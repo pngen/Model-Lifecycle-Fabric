@@ -13,14 +13,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <intrin.h>
 #else
 #include <dlfcn.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
-#if defined(__x86_64__) || defined(__i386__)
-#include <cpuid.h>
 #endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
 #endif
 
 namespace mlf {
@@ -378,8 +379,8 @@ HostEnvironment discover_host_environment() {
     version.dwOSVersionInfoSize = sizeof(version);
     bool reported = false;
     if (HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll"); ntdll != nullptr) {
-      const auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(
-          ::GetProcAddress(ntdll, "RtlGetVersion"));
+      const auto rtl_get_version =
+          reinterpret_cast<RtlGetVersionFn>(load_symbol(ntdll, "RtlGetVersion"));
       if (rtl_get_version != nullptr && rtl_get_version(&version) == 0) {
         environment.os_version = std::to_string(version.dwMajorVersion) + "." +
                                  std::to_string(version.dwMinorVersion) + " (build " +

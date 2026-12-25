@@ -1,6 +1,7 @@
 #include "engine_impl.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace mlf {
 
@@ -387,10 +388,38 @@ Decision LifecycleEngine::publish_evidence(EvidenceRecord& record) {
   if (!record.subject.compatibility_generation.valid()) {
     record.subject.compatibility_generation = owner->compatibility_generation;
   }
+  if (const RolloutPlan* plan = impl_->rollout_of(record.subject.rollout); plan != nullptr) {
+    // The wire names a rollout and a stage without their generations. The record
+    // describes the ones that are current when it arrives.
+    if (!record.subject.rollout_generation.valid()) {
+      record.subject.rollout_generation = plan->generation;
+    }
+    if (record.subject.stage.valid() && !record.subject.stage_generation.valid()) {
+      for (const StageRecord& entry : plan->history) {
+        if (entry.stage == record.subject.stage) {
+          record.subject.stage_generation = entry.generation;
+        }
+      }
+    }
+  }
   if (record.provenance == Provenance::Unknown) {
     decision.set_outcome(OutcomeCode::Rejected);
     return decision.add(ReasonCode::EvidenceUnknownProvenance,
                         "evidence must declare REAL, SYNTHETIC or UNSUPPORTED provenance");
+  }
+  if (!std::isfinite(record.value) || static_cast<std::uint8_t>(record.verdict) > 2) {
+    // Not a number compares false with every threshold: no failure criterion could
+    // ever trip on it.
+    decision.set_outcome(OutcomeCode::Rejected);
+    return decision.add(ReasonCode::EvidenceUnsatisfiedCriteria,
+                        "evidence carries no usable value or verdict");
+  }
+  if (record.worker.valid()) {
+    // A fenced or superseded boot may not add evidence after its evidence was
+    // withdrawn.
+    const Decision publisher =
+        impl_->check_worker(record.worker, record.boot, CoordinatorEpoch{});
+    if (!publisher.allowed()) return publisher;
   }
   detail::clamp_detail(record.detail, detail::kMaxRecordDetail);
   detail::clamp_detail(record.unit, 32);
@@ -411,15 +440,20 @@ Decision LifecycleEngine::publish_evidence(EvidenceRecord& record) {
   }
   impl_->state.next_evidence_id = record.id.raw() + 1;
   impl_->state.next_evidence_generation = record.generation.raw() + 1;
+  // Identity and generation were handed out, so there is something to save.
+  impl_->bump_sequence();
   return decision;
 }
 
 EvidenceLookup LifecycleEngine::check_evidence(const EvidenceRequirement& requirement,
                                                const EvidenceSubject& subject) const {
   std::lock_guard<std::mutex> guard(mutex_);
-  return impl_->state.evidence.resolve(requirement, subject, WorkerBootId{},
-                                       requirement.require_current_publisher, 0,
-                                       impl_->state.policy.base().max_evidence_age_ticks);
+  EvidenceLookup lookup = impl_->resolve_evidence(requirement, subject);
+  if (lookup.record != nullptr) {
+    lookup.answered = std::make_shared<const EvidenceRecord>(*lookup.record);
+    lookup.record = lookup.answered.get();
+  }
+  return lookup;
 }
 
 std::size_t LifecycleEngine::expire_publisher_evidence(WorkerBootId boot) {
@@ -452,6 +486,12 @@ Decision LifecycleEngine::register_worker(const WorkerRegistration& registration
     }
   }
   const WorkerLease* existing = impl_->worker_of(registration.id);
+  if (existing != nullptr && existing->fenced && existing->boot == registration.boot) {
+    decision.set_outcome(OutcomeCode::Rejected);
+    return decision.add(ReasonCode::WorkerBootStale,
+                        "a fenced boot never regains its lease; a replacement needs a fresh boot "
+                        "identity");
+  }
   if (existing == nullptr && impl_->state.workers.size() >= config_.bounds.max_workers) {
     decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
     return decision.add(ReasonCode::BoundsWorkerCount, "worker bound reached");
@@ -509,10 +549,10 @@ Decision LifecycleEngine::fence_worker(WorkerId id, WorkerBootId boot, Coordinat
 
   // A fenced boot permanently loses authority: its evidence is withdrawn so that
   // no later decision can rely on it.
-  impl_->state.evidence.invalidate_publisher_boot(lease->boot);
+  impl_->state.evidence.invalidate_publisher_boot(lease->boot, lease->id);
   for (auto& entry : impl_->state.attempts) {
     Attempt& attempt = entry.second;
-    if (attempt.boot != lease->boot) continue;
+    if (attempt.worker != lease->id || attempt.boot != lease->boot) continue;
     if (attempt.state == AttemptState::Dispatched) {
       attempt.state = AttemptState::OutcomeUnknown;
       attempt.detail = "performer boot was fenced before the attempt settled";
@@ -542,6 +582,24 @@ bool LifecycleEngine::worker_boot_current(WorkerId id, WorkerBootId boot) const 
 // ---------------------------------------------------------------------------
 // Authority
 // ---------------------------------------------------------------------------
+
+namespace {
+
+/// Give the answer its own copy of every binding it refers to.
+void detach_answer(AuthorityQueryResult& result) {
+  auto owned = std::make_shared<std::vector<AuthorityBinding>>();
+  owned->reserve(1 + result.overlays.size() + result.retained.size());
+  const auto keep = [&owned](const AuthorityBinding*& binding) {
+    owned->push_back(*binding);
+    binding = &owned->back();
+  };
+  if (result.binding != nullptr) keep(result.binding);
+  for (const AuthorityBinding*& binding : result.overlays) keep(binding);
+  for (const AuthorityBinding*& binding : result.retained) keep(binding);
+  result.answered = std::move(owned);
+}
+
+}  // namespace
 
 AuthorityQueryResult LifecycleEngine::query_authority(ScopeId scope) const {
   std::lock_guard<std::mutex> guard(mutex_);
@@ -576,6 +634,7 @@ AuthorityQueryResult LifecycleEngine::query_authority(ScopeId scope) const {
       result.explanation.set("exclusive_bindings", exclusive_count);
       result.explanation.add(ReasonCode::PolicyDeniesCoexistence,
                              "more than one exclusive authority binding exists for a scope");
+      detach_answer(result);
       return result;
     }
     if (node == scope) {
@@ -597,6 +656,7 @@ AuthorityQueryResult LifecycleEngine::query_authority(ScopeId scope) const {
         result.explanation.add(ReasonCode::VersionRetired,
                                "committed authority points at a generation that no longer exists "
                                "or is retired");
+        detach_answer(result);
         return result;
       }
       result.outcome = OutcomeCode::Ok;
@@ -635,6 +695,7 @@ AuthorityQueryResult LifecycleEngine::query_authority(ScopeId scope) const {
                         "no authority is committed at this scope; the answer is inherited from the "
                         "nearest ancestor that holds one");
       }
+      detach_answer(result);
       return result;
     }
   }
@@ -646,6 +707,7 @@ AuthorityQueryResult LifecycleEngine::query_authority(ScopeId scope) const {
   result.explanation.set("canary_overlays", result.overlays.size());
   result.explanation.add(ReasonCode::NoCurrentAuthority,
                          "no scope in the ancestor chain holds a live exclusive binding");
+  detach_answer(result);
   return result;
 }
 

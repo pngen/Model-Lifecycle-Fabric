@@ -13,9 +13,11 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -285,14 +287,17 @@ ProtocolStatus FrameDecoder::feed(const std::uint8_t* data, std::size_t size) {
     failure_ = ProtocolStatus::Oversized;
     return failure_;
   }
-  if (buffer_.size() + size > limits_.max_payload_bytes + kFrameHeaderSize + kFrameTrailerSize) {
+  // Frames already handed out make room first. They are not part of what waits here.
+  if (position_ > 0) {
+    buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(position_));
+    position_ = 0;
+  }
+  // An incomplete frame is always shorter than the longest legal one, whatever has
+  // been read together with it. More than that means nobody takes the frames out.
+  if (buffer_.size() >= limits_.max_payload_bytes + kFrameHeaderSize + kFrameTrailerSize) {
     failed_ = true;
     failure_ = ProtocolStatus::Oversized;
     return failure_;
-  }
-  if (position_ > 0 && position_ == buffer_.size()) {
-    buffer_.clear();
-    position_ = 0;
   }
   buffer_.insert(buffer_.end(), data, data + size);
   return ProtocolStatus::Ok;
@@ -401,6 +406,29 @@ ProtocolStatus Socket::set_blocking(bool blocking, std::string& error) {
     return ProtocolStatus::IoError;
   }
 #endif
+  return ProtocolStatus::Ok;
+}
+
+ProtocolStatus Socket::set_send_timeout(int millis, std::string& error) {
+  if (handle_ == kInvalidHandle) {
+    error = "socket is not open";
+    return ProtocolStatus::Closed;
+  }
+#ifdef _WIN32
+  const DWORD value = millis > 0 ? static_cast<DWORD>(millis) : 0;
+  const int result = ::setsockopt(static_cast<SOCKET>(handle_), SOL_SOCKET, SO_SNDTIMEO,
+                                  reinterpret_cast<const char*>(&value), sizeof(value));
+#else
+  timeval value{};
+  value.tv_sec = millis > 0 ? millis / 1000 : 0;
+  value.tv_usec = millis > 0 ? (millis % 1000) * 1000 : 0;
+  const int result =
+      ::setsockopt(static_cast<int>(handle_), SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value));
+#endif
+  if (result != 0) {
+    error = "setsockopt(SO_SNDTIMEO) failed";
+    return ProtocolStatus::IoError;
+  }
   return ProtocolStatus::Ok;
 }
 
@@ -557,7 +585,12 @@ ProtocolStatus Socket::send_all(const std::uint8_t* data, std::size_t size, std:
     const int written = ::send(static_cast<SOCKET>(handle_),
                                reinterpret_cast<const char*>(data + sent), static_cast<int>(chunk), 0);
 #else
-    const auto written = ::send(static_cast<int>(handle_), data + sent, chunk, 0);
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+    // A peer that is gone is an error to report, not a signal that ends the process.
+    const auto written = ::send(static_cast<int>(handle_), data + sent, chunk, MSG_NOSIGNAL);
+    if (written < 0 && errno == EINTR) continue;
 #endif
     if (written <= 0) {
       error = "send() failed";
@@ -582,8 +615,10 @@ ProtocolStatus Socket::recv_some(std::uint8_t* data, std::size_t capacity, std::
   }
   received = static_cast<std::size_t>(got);
 #else
-  const auto got = ::recv(static_cast<int>(handle_), data,
-                          std::min<std::size_t>(capacity, 1u << 20), 0);
+  ssize_t got = 0;
+  do {
+    got = ::recv(static_cast<int>(handle_), data, std::min<std::size_t>(capacity, 1u << 20), 0);
+  } while (got < 0 && errno == EINTR);
   if (got == 0) return ProtocolStatus::Closed;
   if (got < 0) {
     error = "recv() failed";
@@ -619,7 +654,7 @@ ProtocolStatus FrameChannel::receive(Frame& out, std::string& error) {
     if (decoded == ProtocolStatus::Ok) return ProtocolStatus::Ok;
     if (decoded != ProtocolStatus::NeedMoreData) return decoded;
 
-    scratch_.resize(64 * 1024);
+    scratch_.resize(read_chunk(limits_));
     std::size_t received = 0;
     const ProtocolStatus read = socket_.recv_some(scratch_.data(), scratch_.size(), received, error);
     if (read != ProtocolStatus::Ok) return read;

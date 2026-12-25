@@ -169,6 +169,12 @@ struct Frame {
 
 [[nodiscard]] ProtocolStatus encode_frame(const Frame& frame, const ProtocolLimits& limits,
                                           std::vector<std::uint8_t>& out);
+/// Bytes to read from a stream at once: never more than one legal frame, which is
+/// what a FrameDecoder accepts in one feed.
+[[nodiscard]] constexpr std::size_t read_chunk(const ProtocolLimits& limits) noexcept {
+  const std::size_t frame = limits.max_payload_bytes + kFrameHeaderSize + kFrameTrailerSize;
+  return frame < 64u * 1024u ? frame : 64u * 1024u;
+}
 [[nodiscard]] ProtocolStatus decode_frame(const std::uint8_t* data, std::size_t size,
                                           const ProtocolLimits& limits, Frame& out,
                                           std::size_t& consumed);
@@ -261,6 +267,9 @@ class Socket {
   /// non-blocking so that accepting in a loop cannot block after the last
   /// pending connection has been taken.
   [[nodiscard]] ProtocolStatus set_blocking(bool blocking, std::string& error);
+  /// Bound how long one send may wait for a peer that does not read. After a send
+  /// failed this way the stream is unusable and the socket must be closed.
+  [[nodiscard]] ProtocolStatus set_send_timeout(int millis, std::string& error);
 
   /// Half-close so the peer observes orderly shutdown.
   void shutdown_send();
@@ -287,7 +296,10 @@ class FrameChannel {
  public:
   FrameChannel() = default;
   explicit FrameChannel(Socket socket, ProtocolLimits limits = {})
-      : socket_(std::move(socket)), limits_(limits), outbound_(limits.max_pending_frames) {}
+      : socket_(std::move(socket)),
+        limits_(limits),
+        decoder_(limits),
+        outbound_(limits.max_pending_frames) {}
 
   [[nodiscard]] bool valid() const noexcept { return socket_.valid(); }
   [[nodiscard]] Socket& socket() noexcept { return socket_; }

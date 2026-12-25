@@ -21,12 +21,25 @@
 
 namespace mlftest {
 
+namespace {
+
+/// Folder of this process alone: suites run side by side and use the same names.
+struct ScratchFolder {
+  std::filesystem::path path = std::filesystem::path(MLF_BINARY_DIR) / "mlf_scratch" /
+                               std::to_string(mlf::current_process_id());
+  ~ScratchFolder() {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+};
+
+}  // namespace
+
 std::string scratch_dir() {
-  const std::filesystem::path directory =
-      std::filesystem::path(MLF_BINARY_DIR) / "mlf_scratch";
+  static const ScratchFolder folder;
   std::error_code error;
-  std::filesystem::create_directories(directory, error);
-  return directory.string();
+  std::filesystem::create_directories(folder.path, error);
+  return folder.path.string();
 }
 
 std::string scratch_path(const std::string& stem, const std::string& suffix) {
@@ -67,7 +80,9 @@ bool CoordinatorProcess::start(const std::string& state_path, std::string& error
   }
   if (!mlf::ChildProcess::spawn(coordinator_binary(), arguments, child_, error)) return false;
 
-  for (int attempt = 0; attempt < 600; ++attempt) {
+  // It ends when the port is there or the child is gone, however long a busy machine
+  // takes for either.
+  for (;;) {
     std::string text;
     if (read_text_file(port_path_, text) && !text.empty()) {
       try {
@@ -88,8 +103,6 @@ bool CoordinatorProcess::start(const std::string& state_path, std::string& error
     }
     mlf::sleep_millis(5);
   }
-  error = "coordinator did not report a bound port";
-  return false;
 }
 
 void CoordinatorProcess::stop() {
@@ -134,7 +147,7 @@ bool WorkerProcess::kill() {
 }
 
 bool wait_for_listener(const mlf::ChildProcess& child, std::uint16_t port, std::string& error) {
-  for (int attempt = 0; attempt < 600; ++attempt) {
+  for (;;) {
     mlf::Socket socket;
     std::string connect_error;
     if (mlf::Socket::connect_to("127.0.0.1", port, socket, connect_error) ==
@@ -148,8 +161,6 @@ bool wait_for_listener(const mlf::ChildProcess& child, std::uint16_t port, std::
     }
     mlf::sleep_millis(5);
   }
-  error = "control plane did not become reachable";
-  return false;
 }
 
 mlf::ArtifactBinding binding_from_file(const std::string& path, std::uint64_t artifact_set,

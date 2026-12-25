@@ -506,11 +506,10 @@ equivalent. When `MLF_ENABLE_SANITIZERS` is requested without that runtime
 installed, the configure step fails with an actionable message instead of a link
 error.
 
-On the machine used to validate this release, **AddressSanitizer is UNSUPPORTED**:
-the Visual Studio installation provides only the i386 `clang_rt.asan` runtime, so
-an x64 instrumented build cannot be linked. The equivalent used instead is the
-Debug configuration, which enables MSVC iterator debugging, the debug heap, and
-`/RTC1` runtime checks; the complete suite passes under it.
+On the machine used to validate this release the x64 runtime is installed, and the
+complete suite passes under AddressSanitizer. Where it is missing, the equivalent is
+the Debug configuration, which enables MSVC iterator debugging, the debug heap, and
+`/RTC1` runtime checks.
 
 ## Tests
 

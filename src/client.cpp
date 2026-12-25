@@ -28,19 +28,27 @@ Reply LifecycleClient::call(MessageType type, const std::vector<std::uint8_t>& p
   }
   const ProtocolStatus sent = channel_.send(make_frame(type, payload), error);
   if (sent != ProtocolStatus::Ok) {
+    // Part of the frame may be on its way: nothing sent after it could be read.
+    if (sent == ProtocolStatus::IoError) close();
     reply.outcome = outcome_for(sent);
     reply.add(reason_for(sent), "frame was not delivered");
     return reply;
   }
+  // From here on the coordinator may have acted on the request. Without its answer
+  // the outcome is unknown, and an answer that comes later must not be taken for the
+  // answer to the next request, so the connection ends with every failure.
   Frame response;
   const ProtocolStatus received = channel_.receive(response, error);
   if (received != ProtocolStatus::Ok) {
-    reply.outcome = outcome_for(received);
+    close();
+    if (error.empty()) error = "no reply from the coordinator";
+    reply.outcome = OutcomeCode::OUTCOME_UNKNOWN;
     reply.add(reason_for(received), "no reply from the coordinator");
     return reply;
   }
   if (response.type != MessageType::REPLY) {
-    reply.outcome = OutcomeCode::Rejected;
+    close();
+    reply.outcome = OutcomeCode::OUTCOME_UNKNOWN;
     reply.add(ReasonCode::ProtocolUnknownType,
               std::string("unexpected reply type ") + std::string(to_string(response.type)));
     error = "unexpected reply type";
@@ -50,7 +58,8 @@ Reply LifecycleClient::call(MessageType type, const std::vector<std::uint8_t>& p
   const ProtocolStatus status =
       decode(response.payload.data(), response.payload.size(), limits_, decoded);
   if (status != ProtocolStatus::Ok) {
-    reply.outcome = outcome_for(status);
+    close();
+    reply.outcome = OutcomeCode::OUTCOME_UNKNOWN;
     reply.add(reason_for(status), "reply payload could not be decoded");
     error = "reply payload could not be decoded";
     return reply;

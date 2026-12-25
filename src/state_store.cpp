@@ -1,9 +1,25 @@
 #include "mlf/state_store.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace mlf {
 namespace {
@@ -355,7 +371,12 @@ DecodeLimits DecodeLimits::from_bounds(const RegistryBounds& bounds) {
   limits.max_workers = bounds.max_workers;
   limits.max_evidence = bounds.max_evidence;
   limits.max_attempts = bounds.max_attempts;
-  limits.max_string = bounds.max_name_length * 2;
+  limits.max_stages_per_rollout = bounds.max_stages_per_rollout;
+  limits.max_cohorts_per_rollout = bounds.max_cohorts_per_rollout;
+  limits.max_history_per_rollout = bounds.max_history_per_rollout;
+  // Details and requirements have bounds of their own. A short name bound must not
+  // make them unreadable.
+  limits.max_string = std::max<std::size_t>(limits.max_string, bounds.max_name_length * 2);
   limits.max_digest = bounds.max_digest_length;
   return limits;
 }
@@ -739,6 +760,9 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
   if (size < kHeaderSize + static_cast<std::size_t>(payload_length) + kTrailerSize) {
     return {StateStoreStatus::Truncated, "payload shorter than declared length"};
   }
+  if (size > kHeaderSize + static_cast<std::size_t>(payload_length) + kTrailerSize) {
+    return {StateStoreStatus::InvalidContent, "trailing bytes behind the integrity check"};
+  }
   const std::size_t framed = kHeaderSize + static_cast<std::size_t>(payload_length);
   std::uint32_t stored_crc = 0;
   std::memcpy(&stored_crc, data + framed, sizeof(stored_crc));
@@ -752,16 +776,21 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
   decoded.format_version = format;
 
   ByteReader r(data + kHeaderSize, payload_length);
-  std::uint16_t sections_seen = 0;
+  std::uint32_t sections_seen = 0;
 
   while (!r.exhausted() && r.ok()) {
     const std::uint16_t tag = r.u16();
     const std::uint32_t count = r.u32();
     if (!r.ok()) return {StateStoreStatus::Truncated, "truncated section header"};
-    ++sections_seen;
-    if (sections_seen > kSectionCount + 4) {
-      return {StateStoreStatus::InvalidContent, "too many sections"};
+    // Every section appears exactly once: a repeated one would mix two worlds, and
+    // for a missing one the defaults would pass as recovered truth.
+    if (tag == 0 || tag > kSectionCount) {
+      return {StateStoreStatus::InvalidContent, "unknown section tag"};
     }
+    if ((sections_seen & (1u << tag)) != 0) {
+      return {StateStoreStatus::InvalidContent, "repeated section"};
+    }
+    sections_seen |= 1u << tag;
 
     switch (static_cast<Section>(tag)) {
       case Section::Header: {
@@ -1033,7 +1062,8 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
             for (std::uint32_t k = 0; k < acceptance; ++k) {
               Criterion criterion;
               read_criterion(r, criterion);
-              if (!valid_evidence_kind(static_cast<std::uint8_t>(criterion.kind))) {
+              if (!valid_evidence_kind(static_cast<std::uint8_t>(criterion.kind)) ||
+                  static_cast<std::uint8_t>(criterion.comparison) > 1) {
                 return {StateStoreStatus::InvalidContent, "invalid acceptance criterion"};
               }
               stage.acceptance.push_back(criterion);
@@ -1045,7 +1075,8 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
             for (std::uint32_t k = 0; k < failure; ++k) {
               Criterion criterion;
               read_criterion(r, criterion);
-              if (!valid_evidence_kind(static_cast<std::uint8_t>(criterion.kind))) {
+              if (!valid_evidence_kind(static_cast<std::uint8_t>(criterion.kind)) ||
+                  static_cast<std::uint8_t>(criterion.comparison) > 1) {
                 return {StateStoreStatus::InvalidContent, "invalid failure criterion"};
               }
               stage.failure.push_back(criterion);
@@ -1268,7 +1299,9 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
       case Section::Committed: {
         if (count != 2) return {StateStoreStatus::InvalidContent, "bad committed section shape"};
         const std::uint32_t promotions = r.u32();
-        if (!r.ok() || promotions > limits.max_models * 64u) {
+        // Every promotion a registry ever committed is in here, so the number of
+        // models says nothing about it. The bytes present do.
+        if (!r.ok() || promotions > r.remaining() / 8u) {
           return {StateStoreStatus::BoundsExceeded, "committed promotion count out of range"};
         }
         for (std::uint32_t i = 0; i < promotions; ++i) {
@@ -1278,7 +1311,7 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
           }
         }
         const std::uint32_t rollbacks = r.u32();
-        if (!r.ok() || rollbacks > limits.max_models * 64u) {
+        if (!r.ok() || rollbacks > r.remaining() / 16u) {
           return {StateStoreStatus::BoundsExceeded, "committed rollback count out of range"};
         }
         for (std::uint32_t i = 0; i < rollbacks; ++i) {
@@ -1322,6 +1355,9 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
 
   if (!r.ok()) return {StateStoreStatus::Truncated, "state payload truncated"};
   if (!r.exhausted()) return {StateStoreStatus::InvalidContent, "trailing bytes in state payload"};
+  if (sections_seen != (1u << (kSectionCount + 1u)) - 2u) {
+    return {StateStoreStatus::InvalidContent, "a section is missing"};
+  }
 
   // Cross-section consistency. A structurally valid file can still describe an
   // impossible lifecycle world; that is rejected here rather than partially
@@ -1462,6 +1498,90 @@ StateStoreResult deserialize_durable_state(const std::uint8_t* data, std::size_t
   return result;
 }
 
+namespace {
+
+#ifdef _WIN32
+/// True after a short wait when a file was refused because another process, such as an
+/// inspection tool or a virus scanner, had it open; false when waiting is over.
+bool held_for_a_moment(DWORD code, int attempt) {
+  if ((code != ERROR_ACCESS_DENIED && code != ERROR_SHARING_VIOLATION) || attempt >= 50) {
+    return false;
+  }
+  ::Sleep(2);
+  return true;
+}
+#endif
+
+/// Write a file completely and through to the device.
+bool write_through(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+#ifdef _WIN32
+  HANDLE file = INVALID_HANDLE_VALUE;
+  for (int attempt = 0;; ++attempt) {
+    file = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) break;
+    if (!held_for_a_moment(::GetLastError(), attempt)) return false;
+  }
+  std::size_t written = 0;
+  bool ok = true;
+  while (ok && written < bytes.size()) {
+    const DWORD chunk =
+        static_cast<DWORD>(std::min<std::size_t>(bytes.size() - written, 1u << 20));
+    DWORD done = 0;
+    ok = ::WriteFile(file, bytes.data() + written, chunk, &done, nullptr) != 0 && done != 0;
+    written += done;
+  }
+  ok = ok && ::FlushFileBuffers(file) != 0;
+  return ::CloseHandle(file) != 0 && ok;
+#else
+  const int file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (file < 0) return false;
+  std::size_t written = 0;
+  bool ok = true;
+  while (ok && written < bytes.size()) {
+    const ssize_t done = ::write(file, bytes.data() + written, bytes.size() - written);
+    if (done < 0 && errno == EINTR) continue;
+    ok = done > 0;
+    if (ok) written += static_cast<std::size_t>(done);
+  }
+  ok = ok && ::fsync(file) == 0;
+  return ::close(file) == 0 && ok;
+#endif
+}
+
+/// Put a fully written file in the place of another in one step. When this fails the
+/// destination still holds what it held before.
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to,
+                  std::string& error) {
+#ifdef _WIN32
+  for (int attempt = 0;; ++attempt) {
+    if (::MoveFileExW(from.c_str(), to.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+      return true;
+    }
+    const DWORD code = ::GetLastError();
+    if (!held_for_a_moment(code, attempt)) {
+      error = "error " + std::to_string(code);
+      return false;
+    }
+  }
+#else
+  if (::rename(from.c_str(), to.c_str()) != 0) {
+    error = std::strerror(errno);
+    return false;
+  }
+  // The new name is durable only once its directory is.
+  const std::filesystem::path directory = to.has_parent_path() ? to.parent_path() : ".";
+  const int handle = ::open(directory.c_str(), O_RDONLY | O_CLOEXEC);
+  const bool synced = handle >= 0 && ::fsync(handle) == 0;
+  if (handle >= 0) ::close(handle);
+  if (!synced) error = "directory could not be synchronized";
+  return synced;
+#endif
+}
+
+}  // namespace
+
 StateStoreResult save_durable_state(const DurableState& state, const DecodeLimits& limits,
                                     const std::string& path) {
   std::vector<std::uint8_t> bytes;
@@ -1478,27 +1598,14 @@ StateStoreResult save_durable_state(const DurableState& state, const DecodeLimit
     if (ec) return {StateStoreStatus::IoError, "cannot create state directory: " + ec.message()};
   }
 
-  {
-    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (!stream) return {StateStoreStatus::IoError, "cannot open temporary state file"};
-    stream.write(reinterpret_cast<const char*>(bytes.data()),
-                 static_cast<std::streamsize>(bytes.size()));
-    stream.flush();
-    if (!stream) return {StateStoreStatus::IoError, "temporary state file write failed"};
+  if (!write_through(temporary, bytes)) {
+    std::filesystem::remove(temporary, ec);
+    return {StateStoreStatus::IoError, "temporary state file write failed"};
   }
-
-  std::filesystem::rename(temporary, destination, ec);
-  if (ec) {
-    std::error_code remove_ec;
-    std::filesystem::remove(destination, remove_ec);
-    std::error_code retry_ec;
-    std::filesystem::rename(temporary, destination, retry_ec);
-    if (retry_ec) {
-      std::error_code cleanup_ec;
-      std::filesystem::remove(temporary, cleanup_ec);
-      return {StateStoreStatus::AtomicReplaceFailed,
-              "atomic replacement failed: " + retry_ec.message()};
-    }
+  std::string replace_error;
+  if (!replace_file(temporary, destination, replace_error)) {
+    std::filesystem::remove(temporary, ec);
+    return {StateStoreStatus::AtomicReplaceFailed, "atomic replacement failed: " + replace_error};
   }
   return {};
 }

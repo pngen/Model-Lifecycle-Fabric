@@ -142,8 +142,8 @@ std::string describe_inequality(const char* left_name, const char* right_name, c
 
 #define MLF_CHECK_EQ(A, B)                                                              \
   do {                                                                                  \
-    const auto& mlftest_a = (A);                                                        \
-    const auto& mlftest_b = (B);                                                        \
+    const auto mlftest_a = (A);                                                         \
+    const auto mlftest_b = (B);                                                         \
     if (!::mlftest::eq(mlftest_a, mlftest_b)) {                                         \
       ::mlftest::fail(__FILE__, __LINE__,                                               \
                       ::mlftest::describe_inequality(#A, #B, mlftest_a, mlftest_b));     \

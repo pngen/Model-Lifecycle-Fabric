@@ -1,10 +1,16 @@
 // Persistence hardening: no partial apply under any corruption.
+#include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
 
+#include "mlf/client.hpp"
+#include "mlf/coordinator.hpp"
 #include "mlf/state_store.hpp"
 
 #include "mlf_test.hpp"
 #include "scenario.hpp"
+#include "test_process_util.hpp"
 
 using namespace mlf;
 using mlftest::require_ok;
@@ -264,4 +270,252 @@ MLF_TEST(persistence_adversarial, a_partial_temporary_file_is_never_loaded) {
   MLF_CHECK(!result.ok());
   MLF_CHECK(result.status == StateStoreStatus::Truncated);
   mlftest::remove_file(path);
+}
+
+// ---------------------------------------------------------------------------
+// What was written can be read, and what was acknowledged is there
+// ---------------------------------------------------------------------------
+namespace {
+
+/// Write the state of an engine and read it into a fresh one with equal bounds.
+Decision reload(const LifecycleEngine& engine, const EngineConfig& config,
+                LifecycleEngine& target) {
+  const DecodeLimits limits = DecodeLimits::from_bounds(config.bounds);
+  const auto state = engine.export_durable_state();
+  std::vector<std::uint8_t> bytes;
+  StateStoreResult result = serialize_durable_state(*state, limits, bytes);
+  DurableState decoded;
+  if (result.ok()) result = deserialize_durable_state(bytes.data(), bytes.size(), limits, decoded);
+  if (!result.ok()) {
+    return Decision(OutcomeCode::Rejected, Reason(ReasonCode::SnapshotGenerationStale,
+                                                  std::string(to_string(result.status)) + ": " +
+                                                      result.detail));
+  }
+  return target.import_durable_state(decoded, next_generation(decoded.epoch));
+}
+
+RegisterModelMessage model_named(const std::string& name) {
+  RegisterModelMessage message;
+  message.name = name;
+  message.provenance = Provenance::Synthetic;
+  return message;
+}
+
+DurableState stored_state(const std::string& path) {
+  DurableState state;
+  const StateStoreResult result = load_durable_state(path, DecodeLimits{}, state);
+  if (!result.ok()) throw mlftest::Failure("state could not be loaded: " + result.detail);
+  return state;
+}
+
+}  // namespace
+
+MLF_TEST(persistence_adversarial, a_short_name_bound_keeps_details_readable) {
+  EngineConfig config;
+  config.bounds.max_name_length = 24;
+  mlftest::Scenario scenario = mlftest::make_scenario(1201, 1024, config);
+  require_ok(scenario.engine->publish_compatibility(scenario.v1, scenario.environment,
+                                                    CompatibilityOutcome::COMPATIBLE,
+                                                    std::string(120, 'd'), Provenance::Synthetic),
+             "detail within its own bound");
+  LifecycleEngine recovered(config);
+  const Decision decision = reload(*scenario.engine, config, recovered);
+  MLF_CHECK_MSG(decision.allowed(), decision.render());
+}
+
+MLF_TEST(persistence_adversarial, many_committed_promotions_stay_readable) {
+  EngineConfig config;
+  config.bounds.max_models = 1;
+  mlftest::Scenario scenario = mlftest::make_scenario(1202, 1024, config);
+  LifecycleEngine& engine = *scenario.engine;
+  for (int i = 0; i < 70; ++i) {
+    require_ok(mlftest::promote_immediately(engine, scenario, scenario.v1, scenario.global,
+                                            ModelVersionId{})
+                   .decision,
+               "promote");
+    RevalidationRequest revalidate;
+    revalidate.model = scenario.model;
+    revalidate.version = scenario.v1;
+    static_cast<void>(engine.revalidate(revalidate));
+    require_ok(engine.publish_compatibility(scenario.v1, scenario.environment,
+                                            CompatibilityOutcome::COMPATIBLE, "again",
+                                            Provenance::Synthetic),
+               "compatibility");
+  }
+  LifecycleEngine recovered(config);
+  const Decision decision = reload(engine, config, recovered);
+  MLF_CHECK_MSG(decision.allowed(), decision.render());
+}
+
+MLF_TEST(persistence_adversarial, a_policy_with_repeated_kinds_stays_readable) {
+  mlftest::Scenario scenario = mlftest::make_scenario(1203);
+  LifecyclePolicy policy = scenario.engine->current_policy();
+  policy.generation = next_generation(policy.generation);
+  policy.globally_required_evidence.assign(30, EvidenceKind::Signature);
+  policy.promotable_scope_kinds.assign(20, ScopeKind::Cluster);
+  require_ok(scenario.engine->set_policy(policy), "policy");
+  LifecycleEngine recovered;
+  const Decision decision = reload(*scenario.engine, EngineConfig{}, recovered);
+  MLF_CHECK_MSG(decision.allowed(), decision.render());
+  MLF_CHECK_EQ(recovered.current_policy().globally_required_evidence.size(), 1u);
+}
+
+MLF_TEST(persistence_adversarial, a_requirement_that_could_not_be_read_back_is_refused) {
+  mlftest::Scenario scenario = mlftest::make_scenario(1204);
+  RegisterVersionRequest request;
+  request.model = scenario.model;
+  request.label = "long";
+  request.artifact.set_id = ArtifactSetId(4);
+  request.artifact.generation = ArtifactGeneration(1);
+  request.artifact.digest = "long";
+  request.requirements.runtime = std::string(300, 'r');
+  ModelVersionId version;
+  const Decision refused = scenario.engine->register_version(request, version);
+  MLF_CHECK(!refused.allowed());
+  MLF_CHECK(refused.has(ReasonCode::BoundsStringLength));
+}
+
+MLF_TEST(persistence_adversarial, an_allocator_never_hands_out_a_used_identity) {
+  mlftest::Scenario scenario = mlftest::make_scenario(1205);
+  DurableState state = *scenario.engine->export_durable_state();
+  state.next_version_id = 1;
+  LifecycleEngine recovered;
+  require_ok(recovered.import_durable_state(state, next_generation(state.epoch)), "import");
+  RegisterVersionRequest request;
+  request.model = scenario.model;
+  request.label = "3.0.0";
+  request.artifact.set_id = ArtifactSetId(4);
+  request.artifact.generation = ArtifactGeneration(1);
+  request.artifact.digest = "third";
+  ModelVersionId version;
+  require_ok(recovered.register_version(request, version), "register");
+  MLF_CHECK_EQ(recovered.versions(scenario.model).size(), 3u);
+  MLF_CHECK_EQ(mlftest::version_of(recovered, version).label, std::string("3.0.0"));
+}
+
+MLF_TEST(persistence_adversarial, a_file_with_more_or_less_than_its_sections_is_refused) {
+  const std::vector<std::uint8_t> valid = valid_state(1206);
+  std::vector<std::uint8_t> longer = valid;
+  longer.push_back(0);
+  MLF_CHECK(decode_status(longer) != StateStoreStatus::Ok);
+
+  // Cut the last section, the allocators, and make length and checksum fit again.
+  constexpr std::size_t kAllocators = 2 + 4 + 13 * 8;
+  std::vector<std::uint8_t> shorter(valid.begin(),
+                                    valid.end() - static_cast<std::ptrdiff_t>(kAllocators + 4));
+  const auto put32 = [](std::vector<std::uint8_t>& out, std::size_t at, std::uint32_t value) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      out[at + i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xffu);
+    }
+  };
+  put32(shorter, 8, static_cast<std::uint32_t>(shorter.size() - 12));
+  const std::uint32_t checksum = crc32(shorter.data(), shorter.size());
+  shorter.resize(shorter.size() + 4);
+  put32(shorter, shorter.size() - 4, checksum);
+  MLF_CHECK_EQ(decode_status(shorter), StateStoreStatus::InvalidContent);
+}
+
+MLF_TEST(persistence_adversarial, every_saved_view_is_a_snapshot_of_its_own) {
+  mlftest::Scenario scenario = mlftest::make_scenario(1207);
+  const auto first = scenario.engine->export_durable_state();
+  const auto second = scenario.engine->export_durable_state();
+  MLF_CHECK(second->generation > first->generation);
+}
+
+MLF_TEST(persistence_adversarial, a_restart_never_uses_an_epoch_twice) {
+  const std::string path = mlftest::scratch_path("epoch-reuse", ".mlfs");
+  mlftest::remove_file(path);
+  CoordinatorConfig config;
+  config.state_path = path;
+  std::vector<std::uint64_t> epochs;
+  for (int start = 0; start < 3; ++start) {
+    // Nothing happens between the restarts: only the epoch itself is there to save.
+    LifecycleCoordinator coordinator(config);
+    std::string error;
+    MLF_CHECK_MSG(coordinator.start(error), error);
+    epochs.push_back(coordinator.engine().epoch().raw());
+    coordinator.stop();
+  }
+  mlftest::remove_file(path);
+  MLF_CHECK(epochs[1] > epochs[0]);
+  MLF_CHECK(epochs[2] > epochs[1]);
+}
+
+MLF_TEST(persistence_adversarial, a_state_that_cannot_be_opened_is_not_a_first_start) {
+  // A directory cannot be read as a file, and it is certainly there.
+  CoordinatorConfig config;
+  config.state_path = mlftest::scratch_dir();
+  LifecycleCoordinator coordinator(config);
+  std::string error;
+  const bool started = coordinator.start(error);
+  coordinator.stop();
+  MLF_CHECK(!started);
+  MLF_CHECK(error.find("durable state") != std::string::npos);
+}
+
+MLF_TEST(persistence_adversarial, a_change_that_cannot_be_saved_is_taken_back) {
+  const std::string path = mlftest::scratch_path("taken-back", ".mlfs");
+  const std::filesystem::path blocker = path + ".tmp";
+  mlftest::remove_file(path);
+  mlftest::InProcessCoordinator coordinator;
+  CoordinatorConfig config;
+  config.state_path = path;
+  std::string error;
+  MLF_CHECK_MSG(coordinator.start(error, config), error);
+  LifecycleClient client;
+  MLF_CHECK(client.connect("127.0.0.1", coordinator.port(), error));
+  MLF_CHECK(client.call(model_named("kept"), error).ok());
+  // The temporary file cannot be created while a directory has its name.
+  std::filesystem::create_directory(blocker);
+  const Reply lost = client.call(model_named("lost"), error);
+  std::filesystem::remove(blocker);
+  MLF_CHECK(!lost.ok());
+  MLF_CHECK_EQ(lost.reasons.front().code, ReasonCode::TransactionRolledBack);
+  const Reply state = client.call(QueryStateMessage{}, error);
+  MLF_CHECK_MSG(state.ok(), state.render());
+  MLF_CHECK_EQ(state.u64("models"), 1u);
+  // The next change is saved, and the one that failed is not saved along with it.
+  MLF_CHECK(client.call(model_named("next"), error).ok());
+  client.close();
+  coordinator.stop();
+  const DurableState saved = stored_state(path);
+  mlftest::remove_file(path);
+  MLF_CHECK_EQ(saved.models.size(), 2u);
+  for (const auto& entry : saved.models) MLF_CHECK(entry.second.name != "lost");
+}
+
+MLF_TEST(persistence_adversarial, scopes_and_approvals_are_durable_once_acknowledged) {
+  const std::string path = mlftest::scratch_path("acknowledged", ".mlfs");
+  mlftest::remove_file(path);
+  mlftest::InProcessCoordinator coordinator;
+  CoordinatorConfig config;
+  config.state_path = path;
+  std::string error;
+  MLF_CHECK_MSG(coordinator.start(error, config), error);
+  LifecycleClient client;
+  MLF_CHECK(client.connect("127.0.0.1", coordinator.port(), error));
+  MLF_CHECK(client.call(model_named("m"), error).ok());
+  RegisterVersionMessage version;
+  version.model = ModelId(1);
+  version.label = "1";
+  version.artifact.set_id = ArtifactSetId(1);
+  version.artifact.generation = ArtifactGeneration(1);
+  version.artifact.digest = "d";
+  MLF_CHECK(client.call(version, error).ok());
+  RegisterScopeMessage scope;
+  scope.path = "global/cluster:late";
+  MLF_CHECK(client.call(scope, error).ok());
+  const std::size_t scopes = stored_state(path).scopes.size();
+  PublishEvidenceMessage approval;
+  approval.version = ModelVersionId(1);
+  approval.kind = EvidenceKind::ManualApproval;
+  approval.verdict = EvidenceVerdict::Satisfied;
+  approval.provenance = Provenance::Real;
+  MLF_CHECK(client.call(approval, error).ok());
+  const std::size_t evidence = stored_state(path).evidence.size();
+  client.close();
+  coordinator.stop();
+  mlftest::remove_file(path);
+  MLF_CHECK_EQ(scopes, 2u);
+  MLF_CHECK_EQ(evidence, 1u);
 }

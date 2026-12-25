@@ -72,6 +72,16 @@ void clamp_detail(std::string& text, std::size_t max_length) {
   if (text.size() > max_length) text.resize(max_length);
 }
 
+bool valid_requirements(const ModelRequirements& requirements) noexcept {
+  for (const std::string* text :
+       {&requirements.runtime, &requirements.runtime_min_version, &requirements.backend,
+        &requirements.architecture, &requirements.precision, &requirements.tokenizer_generation,
+        &requirements.adapter_set}) {
+    if (text->size() > kMaxRequirementLength) return false;
+  }
+  return true;
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -167,10 +177,7 @@ Decision LifecycleEngine::Impl::check_evidence_list(
     const std::vector<EvidenceRequirement>& requirements, const EvidenceSubject& subject) const {
   Decision decision(OutcomeCode::Accepted);
   for (const EvidenceRequirement& requirement : requirements) {
-    const EvidenceLookup lookup =
-        state.evidence.resolve(requirement, subject, WorkerBootId{},
-                               requirement.require_current_publisher, 0,
-                               state.policy.base().max_evidence_age_ticks);
+    const EvidenceLookup lookup = resolve_evidence(requirement, subject);
     switch (lookup.currentness) {
       case EvidenceCurrentness::Current:
         if (lookup.record->verdict != requirement.required_verdict) {
@@ -215,6 +222,57 @@ Decision LifecycleEngine::Impl::check_evidence_list(
   }
   decision.normalize();
   return decision;
+}
+
+EvidenceLookup LifecycleEngine::Impl::resolve_evidence(const EvidenceRequirement& requirement,
+                                                       const EvidenceSubject& subject) const {
+  EvidenceRequirement stored = requirement;
+  stored.require_current_publisher = false;
+  EvidenceLookup lookup =
+      state.evidence.resolve(stored, subject, WorkerBootId{}, false, state.evidence.latest_tick(),
+                             state.policy.base().max_evidence_age_ticks);
+  if (!requirement.require_current_publisher || !lookup.usable()) return lookup;
+  // Only a boot that holds an unfenced lease now is a current publisher.
+  const WorkerLease* lease = worker_of(lookup.record->worker);
+  if (lease == nullptr || lease->fenced || !lookup.record->boot.valid() ||
+      lease->boot != lookup.record->boot) {
+    lookup.currentness = EvidenceCurrentness::PublisherStale;
+  }
+  return lookup;
+}
+
+Reason LifecycleEngine::Impl::rollback_target_fault(const ModelVersionRecord* target,
+                                                    ModelGeneration expected) const {
+  if (target == nullptr) {
+    return Reason(ReasonCode::RollbackTargetUnknown, "declared rollback target is not registered");
+  }
+  if (target->retired()) {
+    return Reason(ReasonCode::RollbackTargetRetired, "declared rollback target is retired");
+  }
+  if (!target->artifact.valid()) {
+    return Reason(ReasonCode::RollbackTargetArtifactMissing,
+                  "declared rollback target has no artifact binding");
+  }
+  if (!target->has_compatibility()) {
+    return Reason(ReasonCode::RollbackTargetIncompatible,
+                  "declared rollback target has no current compatibility");
+  }
+  bool compatible = false;
+  for (const CompatibilityFact* fact : state.compatibility.facts_for(target->version)) {
+    if (fact->model_generation == target->generation &&
+        fact->artifact_generation == target->artifact.generation &&
+        is_serving_compatible(fact->outcome)) {
+      compatible = true;
+    }
+  }
+  if (!compatible) {
+    return Reason(ReasonCode::RollbackTargetIncompatible,
+                  "no environment reports the declared rollback target compatible");
+  }
+  if (expected.valid() && expected != target->generation) {
+    return Reason(ReasonCode::ModelGenerationMismatch, "rollback target generation advanced");
+  }
+  return Reason{};
 }
 
 CompatibilityResult LifecycleEngine::Impl::resolve_compatibility_for(
@@ -263,8 +321,7 @@ LifecycleEngine::Impl::CriterionResult LifecycleEngine::Impl::evaluate_criterion
   requirement.kind = criterion.kind;
   requirement.required_verdict = EvidenceVerdict::Satisfied;
   requirement.require_exact_subject = true;
-  const EvidenceLookup lookup = state.evidence.resolve(
-      requirement, subject, WorkerBootId{}, false, 0, state.policy.base().max_evidence_age_ticks);
+  const EvidenceLookup lookup = resolve_evidence(requirement, subject);
   if (lookup.currentness != EvidenceCurrentness::Current || lookup.record == nullptr) {
     result.present = false;
     result.detail = std::string(to_string(lookup.currentness));
@@ -331,6 +388,15 @@ detail::PlanStaleness LifecycleEngine::Impl::check_plan_bindings(const RolloutPl
     staleness.detail = "plan root scope generation advanced";
     return staleness;
   }
+  if (plan.rollback_target.valid() && plan.rollback_target_generation.valid()) {
+    const ModelVersionRecord* target = version_of(plan.model, plan.rollback_target);
+    if (target == nullptr || target->generation != plan.rollback_target_generation) {
+      staleness.stale = true;
+      staleness.reason = ReasonCode::ModelGenerationMismatch;
+      staleness.detail = "rollback target generation advanced";
+      return staleness;
+    }
+  }
   return staleness;
 }
 
@@ -371,6 +437,28 @@ Decision LifecycleEngine::Impl::grant_authority(ModelVersionRecord& record, Scop
     return decision.add(ReasonCode::UnknownScope, "authority target scope is not registered");
   }
 
+  const std::vector<const AuthorityBinding*> live = state.authority.live_bindings_for(scope);
+  if (supersede_existing) {
+    // Everything that can refuse the grant is settled before anything changes.
+    const AuthorityBinding* holder = nullptr;
+    for (const AuthorityBinding* current : live) {
+      if (current->kind == AuthorityKind::Exclusive) holder = current;
+    }
+    const bool retains = holder != nullptr && retention_target.valid() &&
+                         holder->version == retention_target;
+    if (!state.authority.has_room((holder == nullptr ? 1u : 0u) + (retains ? 1u : 0u))) {
+      decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
+      return decision.add(ReasonCode::BoundsHistoryCount, "authority binding bound reached");
+    }
+  } else {
+    // A generation that already serves the scope needs no second binding there.
+    for (const AuthorityBinding* current : live) {
+      if (current->version == record.version && current->model_generation == record.generation &&
+          (current->kind == AuthorityKind::Exclusive || current->kind == kind)) {
+        return decision;
+      }
+    }
+  }
   AuthorityBinding superseded;
   if (supersede_existing) {
     AuthorityBinding binding;
@@ -444,14 +532,26 @@ Decision LifecycleEngine::Impl::grant_authority(ModelVersionRecord& record, Scop
     }
   }
 
+  if (supersede_existing) {
+    // The scope now belongs to one generation: the overlay it was canaried with, a
+    // retention of itself, and the overlays of the generation it displaced all end.
+    for (AuthorityBinding& other : state.authority.raw_mutable()[scope.raw()]) {
+      if (other.superseded || other.kind == AuthorityKind::Exclusive) continue;
+      if (other.version != record.version && other.version != superseded.version) continue;
+      other.superseded = true;
+    }
+  }
+
   // The displaced generation is retained only when the caller named it as the
   // rollback target. Retention is what keeps a rollback executable; it is never
   // granted implicitly to whatever happened to hold the scope.
-  if (superseded.version.valid()) {
+  if (superseded.version.valid() && superseded.version != record.version) {
     ModelVersionRecord* previous = version_mut(superseded.model, superseded.version);
     if (previous != nullptr && !previous->retired()) {
+      const std::size_t kept =
+          state.policy.effective(state.scopes, scope).rollback_retention_generations;
       const bool is_retention_target =
-          retention_target.valid() && retention_target == superseded.version &&
+          kept > 0 && retention_target.valid() && retention_target == superseded.version &&
           (!retention_generation.valid() || retention_generation == superseded.model_generation);
       if (is_retention_target) {
         AuthorityBinding retention;
@@ -474,6 +574,20 @@ Decision LifecycleEngine::Impl::grant_authority(ModelVersionRecord& record, Scop
           for (const Reason& reason : retained.reasons()) decision.add(reason);
           return decision;
         }
+        // Policy keeps a number of predecessors rollback-eligible. Older ones are
+        // released, or no generation that was ever replaced could retire.
+        std::vector<AuthorityBinding*> retentions;
+        for (AuthorityBinding& other : state.authority.raw_mutable()[scope.raw()]) {
+          if (!other.superseded && other.kind == AuthorityKind::RollbackRetained &&
+              other.model == record.model) {
+            retentions.push_back(&other);
+          }
+        }
+        std::sort(retentions.begin(), retentions.end(),
+                  [](const AuthorityBinding* a, const AuthorityBinding* b) {
+                    return a->granted_sequence > b->granted_sequence;
+                  });
+        for (std::size_t i = kept; i < retentions.size(); ++i) retentions[i]->superseded = true;
       }
       // A generation that no longer holds exclusive authority anywhere is
       // draining, not current: it must not be reported as authoritative.
@@ -502,6 +616,34 @@ bool LifecycleEngine::Impl::holds_live_authority(ModelId model, ModelVersionId v
     if (include_canary && binding->kind == AuthorityKind::Draining) return true;
   }
   return false;
+}
+
+void LifecycleEngine::Impl::withdraw_overlays(const RolloutPlan& plan) {
+  withdraw([&plan](const AuthorityBinding& binding) {
+    return binding.rollout == plan.id && binding.rollout_generation == plan.generation &&
+           (binding.kind == AuthorityKind::Canary || binding.kind == AuthorityKind::SplitTraffic);
+  });
+}
+
+void LifecycleEngine::Impl::supersede_plan(RolloutPlan& plan, ReasonCode code,
+                                           std::string detail_text) {
+  plan.superseded = true;
+  plan.stage_entered = false;
+  plan.updated_sequence = bump_sequence();
+  StageRecord entry;
+  entry.stage = plan.stages[plan.current_stage_index].id;
+  entry.generation = plan.current_stage_generation;
+  entry.entered_sequence = plan.created_sequence;
+  entry.decided_sequence = plan.updated_sequence;
+  entry.decision = StageDecision::Superseded;
+  if (!detail_text.empty()) {
+    detail::clamp_detail(detail_text);
+    entry.reasons.emplace_back(code, std::move(detail_text));
+  }
+  plan.history.push_back(std::move(entry));
+  withdraw([&plan](const AuthorityBinding& binding) {
+    return binding.rollout == plan.id && binding.rollout_generation == plan.generation;
+  });
 }
 
 std::vector<const RolloutPlan*> LifecycleEngine::Impl::live_plans_for(ModelVersionId version) const {
@@ -585,10 +727,20 @@ Decision LifecycleEngine::register_version(const RegisterVersionRequest& request
     decision.set_outcome(OutcomeCode::Rejected);
     return decision.add(ReasonCode::InvalidDigest, "artifact digest is empty or malformed");
   }
+  if (!detail::valid_requirements(request.requirements)) {
+    decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
+    return decision.add(ReasonCode::BoundsStringLength, "a model requirement is oversized");
+  }
+  const bool reuse_after_retirement =
+      impl_->state.policy.base().allow_version_label_reuse_after_retirement;
   const auto label_key = std::make_pair(request.model.raw(), request.label);
-  if (impl_->state.version_labels.find(label_key) != impl_->state.version_labels.end()) {
-    decision.set_outcome(OutcomeCode::CONFLICT);
-    return decision.add(ReasonCode::DuplicateVersion, request.label);
+  if (const auto holder = impl_->state.version_labels.find(label_key);
+      holder != impl_->state.version_labels.end()) {
+    const ModelVersionRecord* labelled = impl_->version_of(request.model, holder->second);
+    if (!reuse_after_retirement || labelled == nullptr || !labelled->retired()) {
+      decision.set_outcome(OutcomeCode::CONFLICT);
+      return decision.add(ReasonCode::DuplicateVersion, request.label);
+    }
   }
   std::size_t version_count = 0;
   for (const auto& entry : impl_->state.versions) {
@@ -606,7 +758,7 @@ Decision LifecycleEngine::register_version(const RegisterVersionRequest& request
       return decision.add(ReasonCode::ParentVersionMissing,
                           "declared predecessor is not registered for this model");
     }
-    if (predecessor->retired() && !config_.policy.allow_version_label_reuse_after_retirement) {
+    if (predecessor->retired() && !reuse_after_retirement) {
       decision.set_outcome(OutcomeCode::Rejected);
       return decision.add(ReasonCode::VersionRetired,
                           "predecessor is retired; policy forbids extending a retired lineage");
@@ -633,7 +785,7 @@ Decision LifecycleEngine::register_version(const RegisterVersionRequest& request
   record.created_sequence = impl_->bump_sequence();
   record.updated_sequence = record.created_sequence;
   out = record.version;
-  impl_->state.version_labels.emplace(label_key, record.version);
+  impl_->state.version_labels[label_key] = record.version;
   impl_->state.version_index.emplace(
       record.version.raw(), std::make_pair(record.model.raw(), record.version.raw()));
   impl_->state.versions.emplace(std::make_pair(record.model.raw(), record.version.raw()),
@@ -666,8 +818,13 @@ Decision LifecycleEngine::revise_version(const ReviseVersionRequest& request) {
     decision.set_outcome(OutcomeCode::Rejected);
     return decision.add(ReasonCode::InvalidDigest, "artifact digest is empty or malformed");
   }
+  if (!detail::valid_requirements(request.requirements)) {
+    decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
+    return decision.add(ReasonCode::BoundsStringLength, "a model requirement is oversized");
+  }
   if (request.artifact == record->artifact && request.requirements.runtime ==
                                                   record->requirements.runtime &&
+      request.requirements.runtime_min_version == record->requirements.runtime_min_version &&
       request.requirements.backend == record->requirements.backend &&
       request.requirements.architecture == record->requirements.architecture &&
       request.requirements.precision == record->requirements.precision &&
@@ -692,9 +849,8 @@ Decision LifecycleEngine::revise_version(const ReviseVersionRequest& request) {
   for (auto& entry : impl_->state.rollouts) {
     RolloutPlan& plan = entry.second;
     if (plan.candidate != record->version || !plan.live()) continue;
-    plan.superseded = true;
-    plan.updated_sequence = impl_->bump_sequence();
-    impl_->state.authority.supersede_rollout(plan.id, plan.generation);
+    impl_->supersede_plan(plan, ReasonCode::RolloutSuperseded,
+                          "the candidate was revised while this rollout was live");
   }
   if (record->state != LifecycleState::REGISTERED && record->state != LifecycleState::VALIDATING &&
       record->state != LifecycleState::REVALIDATION_REQUIRED &&
@@ -706,7 +862,11 @@ Decision LifecycleEngine::revise_version(const ReviseVersionRequest& request) {
 
 Decision LifecycleEngine::register_scope(std::string_view path, ScopeId& out) {
   std::lock_guard<std::mutex> guard(mutex_);
-  return impl_->state.scopes.ensure_path(path, out);
+  const std::size_t before = impl_->state.scopes.size();
+  Decision decision = impl_->state.scopes.ensure_path(path, out);
+  // The sequence is what tells the coordinator that there is something to save.
+  if (impl_->state.scopes.size() != before) impl_->bump_sequence();
+  return decision;
 }
 
 Decision LifecycleEngine::set_policy(LifecyclePolicy policy) {
@@ -746,7 +906,15 @@ Decision LifecycleEngine::set_policy(LifecyclePolicy policy) {
     return decision.add(ReasonCode::PolicyGenerationMismatch,
                         "policy generations must strictly increase");
   }
-  impl_->state.policy.set_base(policy);
+  // Repeated kinds say nothing more, but a list longer than the number of kinds
+  // could not be read back from the durable state.
+  const auto by_value = [](auto& kinds) {
+    std::sort(kinds.begin(), kinds.end());
+    kinds.erase(std::unique(kinds.begin(), kinds.end()), kinds.end());
+  };
+  by_value(policy.promotable_scope_kinds);
+  by_value(policy.globally_required_evidence);
+  impl_->state.policy.set_base(std::move(policy));
   impl_->bump_sequence();
   return decision;
 }
@@ -760,6 +928,9 @@ Decision LifecycleEngine::set_scope_policy(const ScopePolicyOverride& override_p
   }
   Decision applied = impl_->state.policy.set_override(override_policy);
   if (!applied.allowed()) return applied;
+  // Attaching a refinement changes the binding of the scope: plans and requests
+  // formed under the old policy cite a superseded scope generation from here on.
+  impl_->state.scopes.touch(override_policy.scope);
   impl_->bump_sequence();
   return decision;
 }

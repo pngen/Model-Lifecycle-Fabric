@@ -19,8 +19,13 @@ WorkerBootId make_boot_id() {
   return WorkerBootId(mixed == 0 ? 1u : mixed);
 }
 
+/// Commands kept while a reply is awaited. The coordinator never has more attempts
+/// than this open by default.
+constexpr std::size_t kMaxDeferredFrames = 8192;
+
 /// Rebuild an evidence message from a synthetic replica observation.
-PublishEvidenceMessage readiness_for(const SyntheticReplica& replica, EvidenceKind kind) {
+PublishEvidenceMessage readiness_for(const SyntheticReplica& replica, EvidenceKind kind,
+                                     std::uint64_t tick) {
   PublishEvidenceMessage message;
   message.version = replica.version;
   message.model_generation = replica.model_generation;
@@ -31,7 +36,7 @@ PublishEvidenceMessage readiness_for(const SyntheticReplica& replica, EvidenceKi
                                                        : EvidenceVerdict::Unsatisfied;
   message.value = (replica.ready && replica.healthy) ? 1.0 : 0.0;
   message.unit = "boolean";
-  message.tick = 0;
+  message.tick = tick;
   message.detail = kind == EvidenceKind::Readiness
                        ? "synthetic replica reports ready"
                        : "synthetic replica reports resident";
@@ -69,6 +74,23 @@ bool LifecycleWorker::send_reply(const Reply& reply, std::string& error) {
   return send_frame(MessageType::REPLY, payload, error);
 }
 
+bool LifecycleWorker::await_reply(Frame& out, std::string& error) {
+  for (;;) {
+    const ProtocolStatus status = channel_.receive(out, error);
+    if (status != ProtocolStatus::Ok) {
+      if (error.empty()) error = "no reply from the coordinator: " + std::string(to_string(status));
+      return false;
+    }
+    if (out.type == MessageType::REPLY) return true;
+    if (deferred_.size() >= kMaxDeferredFrames) {
+      error = "too many commands arrived while a reply was awaited";
+      channel_.close();
+      return false;
+    }
+    deferred_.push_back(std::move(out));
+  }
+}
+
 bool LifecycleWorker::start(std::string& error) {
   std::uint32_t attempt = 0;
   do {
@@ -103,8 +125,7 @@ bool LifecycleWorker::start(std::string& error) {
   if (!send_frame(MessageType::HELLO, payload, error)) return false;
 
   Frame reply_frame;
-  const ProtocolStatus received = channel_.receive(reply_frame, error);
-  if (received != ProtocolStatus::Ok || reply_frame.type != MessageType::REPLY) {
+  if (!await_reply(reply_frame, error)) {
     error = "no HELLO_ACK reply from the coordinator";
     return false;
   }
@@ -133,7 +154,7 @@ bool LifecycleWorker::start(std::string& error) {
   if (!send_frame(MessageType::REGISTER_WORKER, registration_payload, error)) return false;
 
   Frame ack_frame;
-  if (channel_.receive(ack_frame, error) != ProtocolStatus::Ok) {
+  if (!await_reply(ack_frame, error)) {
     error = "no registration acknowledgement from the coordinator";
     return false;
   }
@@ -162,14 +183,14 @@ bool LifecycleWorker::publish_observations(std::string& error) {
   for (const SyntheticReplica& replica : replicas) {
     if (!replica.resident) continue;
     for (EvidenceKind kind : {EvidenceKind::Readiness, EvidenceKind::ResidencyReady}) {
-      PublishEvidenceMessage message = readiness_for(replica, kind);
+      PublishEvidenceMessage message = readiness_for(replica, kind, backend_.tick());
       std::vector<std::uint8_t> payload;
       if (encode(message, config_.limits, payload) != ProtocolStatus::Ok) continue;
       const MessageType type = kind == EvidenceKind::Readiness ? MessageType::PUBLISH_READINESS
                                                                : MessageType::PUBLISH_HEALTH;
       if (!send_frame(type, payload, error)) return false;
       Frame reply_frame;
-      if (channel_.receive(reply_frame, error) != ProtocolStatus::Ok) return false;
+      if (!await_reply(reply_frame, error)) return false;
       Reply reply;
       if (decode(reply_frame.payload.data(), reply_frame.payload.size(), config_.limits, reply) ==
               ProtocolStatus::Ok &&
@@ -208,7 +229,7 @@ bool LifecycleWorker::handle_command(const CommandMessage& command, std::string&
   if (!send_frame(MessageType::PUBLISH_COMPLETION, payload, error)) return false;
 
   Frame reply_frame;
-  if (channel_.receive(reply_frame, error) != ProtocolStatus::Ok) return false;
+  if (!await_reply(reply_frame, error)) return false;
   Reply reply;
   if (decode(reply_frame.payload.data(), reply_frame.payload.size(), config_.limits, reply) !=
       ProtocolStatus::Ok) {
@@ -262,6 +283,10 @@ bool LifecycleWorker::handle_frame(const Frame& frame, std::string& error) {
       channel_.close();
       return true;
     }
+    case MessageType::REPLY:
+      // Nothing is waiting for it. Answering a reply would only call for another one.
+      ++stats_.protocol_rejections;
+      return true;
     default: {
       ++stats_.protocol_rejections;
       Reply reply;
@@ -278,6 +303,11 @@ bool LifecycleWorker::serve_one(std::string& error) {
     return false;
   }
   Frame frame;
+  if (!deferred_.empty()) {
+    frame = std::move(deferred_.front());
+    deferred_.pop_front();
+    return handle_frame(frame, error);
+  }
   const ProtocolStatus status = channel_.receive(frame, error);
   if (status == ProtocolStatus::Closed) {
     error = "coordinator closed the connection";

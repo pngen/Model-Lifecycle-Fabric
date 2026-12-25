@@ -71,12 +71,20 @@ bool ChildProcess::spawn(const std::string& executable, const std::vector<std::s
   for (const std::string& argument : arguments) {
     command_line.push_back(' ');
     // Quote each argument and escape embedded quotes so no shell metacharacter
-    // or space can change the meaning of an argument.
+    // or space can change the meaning of an argument. Backslashes count only in front
+    // of a quote, the closing one included, and are doubled there.
     command_line.push_back('"');
+    std::size_t backslashes = 0;
     for (char c : argument) {
-      if (c == '"') command_line.push_back('\\');
+      if (c == '\\') {
+        ++backslashes;
+        continue;
+      }
+      command_line.append(c == '"' ? backslashes * 2 + 1 : backslashes, '\\');
+      backslashes = 0;
       command_line.push_back(c);
     }
+    command_line.append(backslashes * 2, '\\');
     command_line.push_back('"');
   }
 
@@ -171,9 +179,12 @@ bool ChildProcess::spawn(const std::string& executable, const std::vector<std::s
 
 bool ChildProcess::running() const {
   if (pid_ == 0) return false;
-  int status = 0;
-  const pid_t result = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
-  return result == 0;
+  // Look without reaping: the exit status belongs to poll() and wait().
+  siginfo_t info{};
+  if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+    return false;
+  }
+  return info.si_pid == 0;
 }
 
 ChildState ChildProcess::poll(int& exit_code) {

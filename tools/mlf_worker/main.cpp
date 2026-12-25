@@ -3,6 +3,7 @@
 // A real OS process: it connects to the coordinator over TCP, holds a worker
 // lease bound to its boot identity, executes lifecycle commands against the
 // synthetic backend, and publishes the evidence it observes.
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,14 +27,10 @@ void usage() {
 }
 
 bool parse_u64(const char* text, std::uint64_t& out) {
-  if (text == nullptr || *text == '\0') return false;
-  std::uint64_t value = 0;
-  for (const char* cursor = text; *cursor != '\0'; ++cursor) {
-    if (*cursor < '0' || *cursor > '9') return false;
-    value = value * 10u + static_cast<std::uint64_t>(*cursor - '0');
-  }
-  out = value;
-  return true;
+  if (text == nullptr) return false;
+  const char* end = text + std::strlen(text);
+  const auto parsed = std::from_chars(text, end, out);
+  return parsed.ec == std::errc() && parsed.ptr == end && end != text;
 }
 
 }  // namespace
@@ -80,12 +77,13 @@ int main(int argc, char** argv) {
       while (start <= text.size()) {
         const std::size_t comma = text.find(',', start);
         const std::size_t end = comma == std::string::npos ? text.size() : comma;
-        if (end > start) {
-          std::uint64_t scope = 0;
-          if (parse_u64(text.substr(start, end - start).c_str(), scope) && scope != 0) {
-            config.scopes.push_back(mlf::ScopeId(scope));
-          }
+        std::uint64_t scope = 0;
+        if (!parse_u64(text.substr(start, end - start).c_str(), scope) || scope == 0) {
+          std::fprintf(stderr, "mlf_worker: --scopes must be positive integers separated by "
+                               "commas\n");
+          return 2;
         }
+        config.scopes.push_back(mlf::ScopeId(scope));
         if (comma == std::string::npos) break;
         start = comma + 1;
       }

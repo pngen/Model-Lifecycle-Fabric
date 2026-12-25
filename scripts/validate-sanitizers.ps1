@@ -20,7 +20,8 @@ $root = Split-Path -Parent $PSScriptRoot
 
 . (Join-Path $PSScriptRoot 'msvc-env.ps1') | Out-Null
 
-$msvcLib = Join-Path (Split-Path -Parent (Split-Path -Parent (Get-Command cl.exe).Source)) 'lib\x64'
+$toolset = (Get-Item -LiteralPath (Get-Command cl.exe).Source).Directory.Parent.Parent.Parent.FullName
+$msvcLib = Join-Path $toolset 'lib\x64'
 $asanRuntime = Get-ChildItem -LiteralPath $msvcLib -Filter 'clang_rt.asan_dynamic-x86_64.lib' -ErrorAction SilentlyContinue
 
 if ($asanRuntime) {

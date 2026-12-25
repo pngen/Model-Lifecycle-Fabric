@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "mlf/identity.hpp"
@@ -67,6 +68,9 @@ struct AuthorityQueryResult {
   OutcomeCode outcome{OutcomeCode::NO_AUTHORITATIVE_MODEL};
   ScopeId scope{};
   ScopeGeneration scope_generation{};
+  /// The bindings the pointers below refer to, as they were when the question was
+  /// answered. A later change to the table never reaches into a given answer.
+  std::shared_ptr<const std::vector<AuthorityBinding>> answered{};
   /// The exclusive binding that answers the question, when one exists.
   const AuthorityBinding* binding{nullptr};
   /// True when the answer came from an ancestor scope rather than the scope
@@ -112,6 +116,11 @@ class AuthorityTable {
 
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] std::size_t live_count() const noexcept;
+  /// True when that many further live bindings fit under the bound. Superseded
+  /// history gives way to live bindings, so it does not count here.
+  [[nodiscard]] bool has_room(std::size_t additional) const noexcept {
+    return live_count() + additional <= max_bindings_;
+  }
   void set_max_bindings(std::size_t value) noexcept { max_bindings_ = value; }
   [[nodiscard]] std::size_t max_bindings() const noexcept { return max_bindings_; }
 
@@ -131,6 +140,10 @@ class AuthorityTable {
   [[nodiscard]] bool has_conflict() const;
 
  private:
+  /// Forget superseded bindings. They are history that is not durable either, and
+  /// they must not use up the bound of the live ones.
+  void drop_superseded();
+
   std::map<std::uint64_t, std::vector<AuthorityBinding>> bindings_{};
   std::size_t max_bindings_{16384};
 };

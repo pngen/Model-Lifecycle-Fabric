@@ -28,6 +28,10 @@ struct CoordinatorConfig {
   bool persist_on_change{true};
   /// Longest a single poll iteration may block, in milliseconds.
   int poll_timeout_millis{20};
+  /// Longest one reply or command may wait for a peer that does not read, in
+  /// milliseconds. The session of such a peer is closed, because every other session
+  /// is served by the same thread.
+  int send_timeout_millis{5000};
   /// Whether a corrupt or unreadable durable state file prevents startup.
   bool refuse_start_on_corrupt_state{true};
 };
@@ -111,6 +115,12 @@ class LifecycleCoordinator {
   /// Set while handling a frame that can mutate durable lifecycle state, so the
   /// acknowledgement is written only after the change is durable.
   bool pending_durable_change_{false};
+  /// Engine state from before the frame being handled, while its change is not yet
+  /// durable.
+  std::shared_ptr<const void> checkpoint_{};
+  /// True when the change of the frame being handled could not be saved and was
+  /// taken back.
+  bool change_taken_back_{false};
   CoordinatorStats stats_{};
   Sequence last_saved_sequence_{};
   std::vector<AttemptId> dispatched_{};

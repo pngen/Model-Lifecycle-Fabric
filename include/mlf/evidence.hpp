@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -125,6 +126,9 @@ struct EvidenceRequirement {
 struct EvidenceLookup {
   EvidenceCurrentness currentness{EvidenceCurrentness::Missing};
   const EvidenceRecord* record{nullptr};
+  /// Holds the record when the answer left the engine, so that it stays valid
+  /// whatever happens to the store afterwards.
+  std::shared_ptr<const EvidenceRecord> answered{};
   [[nodiscard]] bool usable() const noexcept {
     return currentness == EvidenceCurrentness::Current && record != nullptr;
   }
@@ -158,8 +162,11 @@ class EvidenceStore {
   /// Every record for a subject, in publication order.
   [[nodiscard]] std::vector<const EvidenceRecord*> history(const EvidenceSubject& subject) const;
 
-  [[nodiscard]] std::size_t size() const noexcept { return records_.size(); }
+  [[nodiscard]] std::size_t size() const noexcept { return record_count_; }
   [[nodiscard]] std::uint64_t dropped() const noexcept { return dropped_; }
+  /// Highest logical tick any published record carried. It is the clock evidence
+  /// age is measured against: the runtime reads no wall clock for this.
+  [[nodiscard]] std::uint64_t latest_tick() const noexcept { return latest_tick_; }
   [[nodiscard]] std::size_t max_records() const noexcept { return max_records_; }
   void set_max_records(std::size_t value) noexcept { max_records_ = value; }
 
@@ -167,8 +174,9 @@ class EvidenceStore {
   /// Returns how many records were removed.
   std::size_t invalidate_model_generation(ModelVersionId version, ModelGeneration current);
 
-  /// Forget every record published by a specific worker boot.
-  std::size_t invalidate_publisher_boot(WorkerBootId boot);
+  /// Forget every record published by a specific worker boot. With a worker given,
+  /// records another worker published under an equal boot value are kept.
+  std::size_t invalidate_publisher_boot(WorkerBootId boot, WorkerId worker = WorkerId{});
 
   /// Forget every record whose kind is listed. Used to withdraw dynamic
   /// telemetry while preserving durable lifecycle evidence.
@@ -193,6 +201,7 @@ class EvidenceStore {
   std::size_t record_count_{0};
   std::size_t max_records_{65536};
   std::uint64_t dropped_{0};
+  std::uint64_t latest_tick_{0};
   EvidenceGeneration watermark_{};
 };
 

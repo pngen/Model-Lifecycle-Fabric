@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,9 @@ class LifecycleWorker {
  private:
   bool send_frame(MessageType type, const std::vector<std::uint8_t>& payload, std::string& error);
   bool send_reply(const Reply& reply, std::string& error);
+  /// Receive the reply to the frame just sent. Commands the coordinator sent before
+  /// it read that frame arrive first; they are kept and handled afterwards.
+  bool await_reply(Frame& out, std::string& error);
   bool handle_command(const CommandMessage& command, std::string& error);
   bool handle_frame(const Frame& frame, std::string& error);
 
@@ -88,6 +92,7 @@ class LifecycleWorker {
   FrameChannel channel_{};
   SyntheticLifecycleBackend backend_{};
   WorkerStats stats_{};
+  std::deque<Frame> deferred_{};
   bool stopping_{false};
 };
 

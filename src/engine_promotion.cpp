@@ -211,22 +211,16 @@ Decision LifecycleEngine::evaluate_promotion_locked(const PromotionRequest& requ
   const ModelVersionRecord* rollback = nullptr;
   if (request.rollback_target.valid()) {
     rollback = impl_->version_of(request.model, request.rollback_target);
-    if (rollback == nullptr) {
-      fault(OutcomeCode::NOT_FOUND, ReasonCode::RollbackTargetUnknown,
-            "declared rollback target is not registered");
-    } else if (rollback->retired()) {
-      fault(OutcomeCode::INCOMPATIBLE, ReasonCode::RollbackTargetRetired,
-            "declared rollback target is retired");
-    } else if (!rollback->artifact.valid()) {
-      fault(OutcomeCode::INCOMPATIBLE, ReasonCode::RollbackTargetArtifactMissing,
-            "declared rollback target has no artifact binding");
-    } else if (!rollback->has_compatibility()) {
-      fault(OutcomeCode::INCOMPATIBLE, ReasonCode::RollbackTargetIncompatible,
-            "declared rollback target has no current compatibility");
-    } else if (request.rollback_target_generation.valid() &&
-               request.rollback_target_generation != rollback->generation) {
-      fault(OutcomeCode::STALE_PLAN, ReasonCode::ModelGenerationMismatch,
-            "rollback target generation advanced");
+    const Reason target_fault =
+        impl_->rollback_target_fault(rollback, request.rollback_target_generation);
+    if (target_fault.code != ReasonCode::None) {
+      fault(target_fault.code == ReasonCode::RollbackTargetUnknown ? OutcomeCode::NOT_FOUND
+            : target_fault.code == ReasonCode::ModelGenerationMismatch ? OutcomeCode::STALE_PLAN
+                                                                       : OutcomeCode::INCOMPATIBLE,
+            target_fault.code, target_fault.detail);
+    } else if (rollback->version == record->version) {
+      fault(OutcomeCode::PROMOTION_BLOCKED, ReasonCode::RollbackTargetRequired,
+            "the candidate cannot be its own rollback target");
     }
   } else {
     // A rollback target is required exactly when the promotion displaces an
@@ -385,6 +379,25 @@ PromotionOutcome LifecycleEngine::promote(const PromotionRequest& request) {
     return outcome;
   }
 
+  const bool immediate = request.request_immediate_cutover ||
+                         request.strategy == RolloutStrategy::ImmediateCutover;
+  if (immediate) {
+    // Room for the new binding and the retention of the one it displaces: a grant
+    // refused after this point would leave a half-committed promotion behind.
+    bool displaces = false;
+    for (const AuthorityBinding* binding :
+         impl_->state.authority.live_bindings_for(request.scope)) {
+      if (binding->kind == AuthorityKind::Exclusive) displaces = true;
+    }
+    const std::size_t needed =
+        displaces ? (request.rollback_target.valid() ? 1u : 0u) : 1u;
+    if (!impl_->state.authority.has_room(needed)) {
+      outcome.decision = Decision(OutcomeCode::BOUNDS_EXCEEDED);
+      outcome.decision.add(ReasonCode::BoundsHistoryCount, "authority binding bound reached");
+      return outcome;
+    }
+  }
+
   // Supersede any in-flight rollout of a different candidate for this model.
   if (effective.supersede_inflight_rollout_on_new_promotion) {
     for (auto& entry : impl_->state.rollouts) {
@@ -392,20 +405,8 @@ PromotionOutcome LifecycleEngine::promote(const PromotionRequest& request) {
       if (!plan.live()) continue;
       if (plan.model != record->model) continue;
       if (plan.candidate == record->version) continue;
-      plan.superseded = true;
-      plan.stage_entered = false;
-      plan.updated_sequence = impl_->bump_sequence();
-      StageRecord record_of_supersession;
-      record_of_supersession.stage = plan.stages[plan.current_stage_index].id;
-      record_of_supersession.generation = plan.current_stage_generation;
-      record_of_supersession.entered_sequence = plan.created_sequence;
-      record_of_supersession.decided_sequence = plan.updated_sequence;
-      record_of_supersession.decision = StageDecision::Superseded;
-      record_of_supersession.reasons.emplace_back(
-          ReasonCode::VersionSuperseded,
-          "a newer promotion superseded this rollout");
-      plan.history.push_back(std::move(record_of_supersession));
-      impl_->state.authority.supersede_rollout(plan.id, plan.generation);
+      impl_->supersede_plan(plan, ReasonCode::VersionSuperseded,
+                            "a newer promotion superseded this rollout");
       ModelVersionRecord* superseded_version = impl_->version_mut(plan.model, plan.candidate);
       if (superseded_version != nullptr && !superseded_version->retired()) {
         impl_->advance_lifecycle_to(*superseded_version, LifecycleState::DRAINING);
@@ -413,8 +414,6 @@ PromotionOutcome LifecycleEngine::promote(const PromotionRequest& request) {
     }
   }
 
-  const bool immediate = request.request_immediate_cutover ||
-                         request.strategy == RolloutStrategy::ImmediateCutover;
   const PromotionId promotion(impl_->state.next_promotion_id);
   const PromotionGeneration promotion_generation = next_generation(record->promotion_generation);
 

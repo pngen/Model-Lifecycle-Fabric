@@ -3,6 +3,7 @@
 // Read-only commands can inspect a durable state file offline, with no
 // coordinator running. Mutation commands require a live coordinator endpoint and
 // go through the same framed protocol every other client uses.
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -89,14 +90,9 @@ void usage() {
 }
 
 bool parse_u64(const std::string& text, std::uint64_t& out) {
-  if (text.empty()) return false;
-  std::uint64_t value = 0;
-  for (char c : text) {
-    if (c < '0' || c > '9') return false;
-    value = value * 10u + static_cast<std::uint64_t>(c - '0');
-  }
-  out = value;
-  return true;
+  const char* end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, out);
+  return !text.empty() && parsed.ec == std::errc() && parsed.ptr == end;
 }
 
 bool parse_options(int argc, char** argv, Options& options) {
@@ -173,9 +169,6 @@ bool parse_options(int argc, char** argv, Options& options) {
       if (!value(text) || !parse_u64(text, options.traffic_percent)) return false;
     } else if (argument == "--immediate") {
       options.immediate = true;
-    } else if (argument == "--help" || argument == "-h") {
-      usage();
-      return false;
     } else {
       std::fprintf(stderr, "mlf_cli: unknown option %s\n", argument.c_str());
       return false;
@@ -220,6 +213,26 @@ bool resolve_scope(mlf::LifecycleClient& client, const std::string& path, mlf::S
   return out.valid();
 }
 
+/// Find a scope path at a live coordinator without creating it. Identities count from
+/// one, and the state query names the path behind each of them.
+bool find_remote_scope(mlf::LifecycleClient& client, const std::string& path, mlf::ScopeId& out,
+                       std::string& error) {
+  std::uint64_t count = 1;
+  for (std::uint64_t id = 1; id <= count; ++id) {
+    mlf::QueryStateMessage query;
+    query.scope = mlf::ScopeId(id);
+    const mlf::Reply reply = client.call(query, error);
+    if (!reply.ok()) return false;
+    count = reply.u64("scopes");
+    const std::string* found = reply.find("scope");
+    if (found != nullptr && *found == path) {
+      out = query.scope;
+      return true;
+    }
+  }
+  return false;
+}
+
 std::string version_label(const mlf::LifecycleEngine& engine, mlf::ModelVersionId id) {
   for (const mlf::ModelVersionRecord& record : engine.all_versions()) {
     if (record.version == id) return record.label;
@@ -242,8 +255,7 @@ void print_version(const mlf::ModelVersionRecord& record) {
 }
 
 /// Load durable state into an offline engine for read-only inspection.
-bool load_offline(const Options& options, mlf::LifecycleEngine& engine) {
-  mlf::DurableState state;
+bool load_offline(const Options& options, mlf::LifecycleEngine& engine, mlf::DurableState& state) {
   const mlf::DecodeLimits limits = mlf::DecodeLimits::from_bounds(engine.bounds());
   const mlf::StateStoreResult result = mlf::load_durable_state(options.state_path, limits, state);
   if (!result.ok()) {
@@ -268,6 +280,7 @@ int read_only_command(const Options& options) {
 
   mlf::LifecycleEngine offline;
   mlf::LifecycleEngine* engine = &offline;
+  mlf::DurableState stored;
   std::optional<mlf::LifecycleClient> client;
   std::string error;
   if (!options.endpoint.empty()) {
@@ -288,7 +301,7 @@ int read_only_command(const Options& options) {
       return 1;
     }
   } else if (!options.state_path.empty()) {
-    if (!load_offline(options, offline)) return 1;
+    if (!load_offline(options, offline, stored)) return 1;
   } else {
     std::fprintf(stderr, "mlf_cli: provide --endpoint or --state\n");
     return 2;
@@ -309,6 +322,10 @@ int read_only_command(const Options& options) {
                    options.command.c_str());
       return 2;
     }
+    if (options.command == "state" && options.version_id == 0) {
+      std::fprintf(stderr, "mlf_cli: --version-id is required\n");
+      return 2;
+    }
     mlf::QueryStateMessage query;
     query.model = mlf::ModelId(options.model_id);
     query.version = mlf::ModelVersionId(options.version_id);
@@ -321,23 +338,19 @@ int read_only_command(const Options& options) {
       std::printf("  reason: %s %s\n", std::string(mlf::to_string(reason.code)).c_str(),
                   reason.detail.c_str());
     }
-    if (options.command == "authority") {
-      if (!options.scope_path.empty()) {
-        const mlf::ScopeId scope = [&]() {
-          for (const mlf::ScopeRecord& record : offline.scopes()) {
-            if (record.path == options.scope_path) return record.id;
-          }
-          return mlf::ScopeId{};
-        }();
-        mlf::QueryAuthorityMessage authority_query;
-        authority_query.scope = scope;
-        mlf::Reply authority = client->call(authority_query, error);
-        std::printf("authority outcome=%s\n",
-                    std::string(mlf::to_string(authority.outcome)).c_str());
-        for (const auto& entry : authority.values) {
-          std::printf("  %-28s = %s\n", entry.first.c_str(), entry.second.c_str());
-        }
+    if (options.command == "authority" && reply.ok()) {
+      mlf::QueryAuthorityMessage authority_query;
+      if (!find_remote_scope(*client, options.scope_path, authority_query.scope, error)) {
+        std::fprintf(stderr, "mlf_cli: scope %s is not registered\n", options.scope_path.c_str());
+        return 1;
       }
+      mlf::Reply authority = client->call(authority_query, error);
+      std::printf("authority outcome=%s\n",
+                  std::string(mlf::to_string(authority.outcome)).c_str());
+      for (const auto& entry : authority.values) {
+        std::printf("  %-28s = %s\n", entry.first.c_str(), entry.second.c_str());
+      }
+      return authority.ok() ? 0 : 1;
     }
     return reply.ok() ? 0 : 1;
   }
@@ -346,9 +359,9 @@ int read_only_command(const Options& options) {
   if (options.command == "summary" || options.command == "epoch") {
     const mlf::StoreStats stats = engine->stats();
     std::printf("coordinator_epoch   = %llu\n",
-                static_cast<unsigned long long>(engine->epoch().raw()));
+                static_cast<unsigned long long>(stored.epoch.raw()));
     std::printf("sequence            = %llu\n",
-                static_cast<unsigned long long>(engine->sequence().raw()));
+                static_cast<unsigned long long>(stored.sequence.raw()));
     std::printf("policy_generation   = %llu\n",
                 static_cast<unsigned long long>(engine->policy_generation().raw()));
     std::printf("snapshot_generation = %llu\n",
@@ -673,6 +686,12 @@ bool is_mutation(const std::string& command) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+      usage();
+      return 0;
+    }
+  }
   Options options;
   if (!parse_options(argc, argv, options)) return 2;
   std::printf("mlf_cli %s (protocol %u, state format %u)\n", std::string(mlf::kVersionString).c_str(),

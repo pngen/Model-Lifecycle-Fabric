@@ -11,7 +11,12 @@
 #include "mlf/coordinator.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <tuple>
 
 #include "mlf/state_store.hpp"
 
@@ -73,45 +78,64 @@ bool LifecycleCoordinator::start(std::string& error) {
   }
 #endif
 
-  // --- recovery -----------------------------------------------------------
-  if (!config_.state_path.empty()) {
-    DurableState loaded;
-    const DecodeLimits limits = DecodeLimits::from_bounds(config_.engine.bounds);
-    const StateStoreResult result = load_durable_state(config_.state_path, limits, loaded);
-    if (result.ok()) {
-      const CoordinatorEpoch next_epoch = next_generation(loaded.epoch);
-      Decision restored = engine_->import_durable_state(loaded, next_epoch);
-      if (!restored.allowed()) {
-        error = "durable state was rejected: " + restored.render();
-        return false;
-      }
-      engine_->invalidate_volatile_state("coordinator restart");
-      ++stats_.recoveries;
-    } else if (result.status == StateStoreStatus::IoError) {
-      // No state file yet: this is a first start.
-    } else if (config_.refuse_start_on_corrupt_state) {
-      error = "durable state could not be loaded (" +
-              std::string(to_string(result.status)) + "): " + result.detail;
-      return false;
-    }
-  }
-
   // --- control plane ------------------------------------------------------
+  // The port comes first: a coordinator that cannot serve must not touch the durable
+  // state another one is working with.
   const ProtocolStatus bound =
       Socket::listen_on(config_.bind_address, config_.port, 64, listener_, error);
   if (bound != ProtocolStatus::Ok) {
     error = std::string("coordinator could not bind: ") + error;
     return false;
   }
-  port_ = listener_.local_port();
+  const auto abandon = [this]() {
+    listener_.close();
+    port_ = 0;
+    return false;
+  };
   // Accepting must never block: the accept loop drains every pending connection
   // and then returns, so a poll iteration cannot wedge the control plane.
   std::string blocking_error;
   const ProtocolStatus nonblocking = listener_.set_blocking(false, blocking_error);
   if (nonblocking != ProtocolStatus::Ok) {
     error = "listener could not be made non-blocking: " + blocking_error;
-    return false;
+    return abandon();
   }
+  port_ = listener_.local_port();
+
+  // --- recovery -----------------------------------------------------------
+  if (!config_.state_path.empty()) {
+    // Only a file that is certainly not there means a first start. One that cannot be
+    // opened or read holds state this coordinator would otherwise overwrite.
+    std::error_code lookup;
+    const bool first_start = !std::filesystem::exists(config_.state_path, lookup) && !lookup;
+    if (!first_start) {
+      DurableState loaded;
+      const DecodeLimits limits = DecodeLimits::from_bounds(config_.engine.bounds);
+      const StateStoreResult result = load_durable_state(config_.state_path, limits, loaded);
+      if (result.ok()) {
+        const CoordinatorEpoch next_epoch = next_generation(loaded.epoch);
+        Decision restored = engine_->import_durable_state(loaded, next_epoch);
+        if (!restored.allowed()) {
+          error = "durable state was rejected: " + restored.render();
+          return abandon();
+        }
+        engine_->invalidate_volatile_state("coordinator restart");
+        ++stats_.recoveries;
+      } else if (config_.refuse_start_on_corrupt_state) {
+        error = "durable state could not be loaded (" +
+                std::string(to_string(result.status)) + "): " + result.detail;
+        return abandon();
+      }
+    }
+    // The first handshake hands the epoch out. Were it not durable by then, the next
+    // restart would use the same epoch again and accept the frames of this one.
+    std::string persist_error;
+    if (!persist(persist_error)) {
+      error = "the coordinator epoch could not be made durable: " + persist_error;
+      return abandon();
+    }
+  }
+  stop_requested_.store(false);
   running_ = true;
   last_saved_sequence_ = engine_->sequence();
   return true;
@@ -139,7 +163,7 @@ LifecycleCoordinator::Session* LifecycleCoordinator::session_for_worker(WorkerId
   if (!worker.valid()) return nullptr;
   for (auto& session : sessions_) {
     if (session == nullptr) continue;
-    if (!session->socket.valid()) continue;
+    if (!session->socket.valid() || !session->registered) continue;
     if (session->worker != worker) continue;
     if (boot.valid() && session->boot != boot) continue;
     return session.get();
@@ -165,6 +189,8 @@ bool LifecycleCoordinator::send_frame(Session& session, MessageType type,
                                     : ProtocolStatus::Closed;
   if (status != ProtocolStatus::Ok) {
     ++stats_.frames_rejected;
+    // Part of the frame may be out, so nothing sent after it could be read.
+    if (status == ProtocolStatus::IoError) close_session(session, "send failed");
     return false;
   }
   ++stats_.frames_sent;
@@ -179,10 +205,16 @@ bool LifecycleCoordinator::send_reply(Session& session, const Reply& reply) {
     std::string persist_error;
     if (!persist_if_changed(persist_error)) {
       ++stats_.frames_rejected;
+      // Nobody may see or build on a change that is not durable, and it must not
+      // become durable with the next one after its requester was told it failed.
+      if (checkpoint_ != nullptr) {
+        engine_->restore(checkpoint_);
+        change_taken_back_ = true;
+      }
       Reply failure;
       failure.outcome = OutcomeCode::Rejected;
       failure.add(ReasonCode::TransactionRolledBack,
-                  "the change was applied in memory but could not be made durable");
+                  "the change could not be made durable and was taken back: " + persist_error);
       std::vector<std::uint8_t> failure_payload;
       if (encode(failure, config_.limits, failure_payload) == ProtocolStatus::Ok) {
         static_cast<void>(send_frame(session, MessageType::REPLY, failure_payload));
@@ -190,10 +222,30 @@ bool LifecycleCoordinator::send_reply(Session& session, const Reply& reply) {
       return false;
     }
   }
+  // An answer that does not fit is cut rather than withheld: the peer waits for it.
+  Reply bounded = reply;
+  if (bounded.reasons.size() > config_.limits.max_reasons) {
+    bounded.set("reasons_total", static_cast<std::uint64_t>(bounded.reasons.size()));
+    bounded.reasons.resize(config_.limits.max_reasons);
+  }
+  if (bounded.values.size() > config_.limits.max_values) {
+    bounded.values.resize(config_.limits.max_values);
+  }
+  for (Reason& reason : bounded.reasons) {
+    if (reason.detail.size() > config_.limits.max_string) {
+      reason.detail.resize(config_.limits.max_string);
+    }
+  }
+  for (auto& entry : bounded.values) {
+    if (entry.second.size() > config_.limits.max_string) {
+      entry.second.resize(config_.limits.max_string);
+    }
+  }
   std::vector<std::uint8_t> payload;
-  const ProtocolStatus encoded = encode(reply, config_.limits, payload);
+  const ProtocolStatus encoded = encode(bounded, config_.limits, payload);
   if (encoded != ProtocolStatus::Ok) {
     ++stats_.frames_rejected;
+    close_session(session, "the reply could not be encoded");
     return false;
   }
   return send_frame(session, MessageType::REPLY, payload);
@@ -207,11 +259,21 @@ void LifecycleCoordinator::accept_ready() {
     if (status != ProtocolStatus::Ok) return;
     // Sessions are serviced synchronously, so they must block.
     std::string blocking_error;
-    if (accepted.set_blocking(true, blocking_error) != ProtocolStatus::Ok) {
+    if (accepted.set_blocking(true, blocking_error) != ProtocolStatus::Ok ||
+        accepted.set_send_timeout(config_.send_timeout_millis, blocking_error) !=
+            ProtocolStatus::Ok) {
       accepted.close();
       ++stats_.frames_rejected;
       continue;
     }
+#ifndef _WIN32
+    // A descriptor beyond the set select() works on cannot be watched.
+    if (accepted.native_handle() >= static_cast<std::uintptr_t>(FD_SETSIZE)) {
+      accepted.close();
+      ++stats_.frames_rejected;
+      continue;
+    }
+#endif
     if (sessions_.size() >= config_.limits.max_connections) {
       // Bounded connections: excess peers are closed immediately rather than
       // queued without limit.
@@ -229,7 +291,9 @@ void LifecycleCoordinator::accept_ready() {
 }
 
 void LifecycleCoordinator::fence_session(Session& session, std::string_view reason) {
-  if (session.worker.valid() && session.boot.valid()) {
+  if (!session.socket.valid()) return;
+  // Only the connection that registered a worker takes its lease down with it.
+  if (session.registered) {
     std::string detail_text(reason);
     Decision fenced = engine_->fence_worker(session.worker, session.boot, session.epoch, detail_text);
     if (fenced.allowed()) ++stats_.worker_fences;
@@ -245,7 +309,7 @@ void LifecycleCoordinator::close_session(Session& session, std::string_view reas
 
 void LifecycleCoordinator::service_session(Session& session) {
   if (!session.socket.valid()) return;
-  session.scratch.resize(64 * 1024);
+  session.scratch.resize(read_chunk(config_.limits));
   std::size_t received = 0;
   std::string error;
   const ProtocolStatus read =
@@ -313,6 +377,9 @@ bool LifecycleCoordinator::poll_once(std::string& error) {
   wait.tv_sec = config_.poll_timeout_millis / 1000;
   wait.tv_usec = (config_.poll_timeout_millis % 1000) * 1000;
   const int ready = ::select(static_cast<int>(max_handle) + 1, &read_set, nullptr, nullptr, &wait);
+#ifndef _WIN32
+  if (ready < 0 && errno == EINTR) return true;
+#endif
   if (ready < 0) {
     error = "select() failed";
     return false;
@@ -356,7 +423,16 @@ bool LifecycleCoordinator::run(std::string& error) {
 std::size_t LifecycleCoordinator::dispatch_pending(std::string& error) {
   static_cast<void>(error);
   std::size_t dispatched = 0;
-  for (const Attempt& attempt : engine_->attempts()) {
+  const std::vector<Attempt> attempts = engine_->attempts();
+  // Attempts that settled need no guard against a second dispatch any more.
+  std::set<AttemptId> open;
+  for (const Attempt& attempt : attempts) {
+    if (attempt.state == AttemptState::Dispatched) open.insert(attempt.id);
+  }
+  dispatched_.erase(std::remove_if(dispatched_.begin(), dispatched_.end(),
+                                   [&open](AttemptId id) { return open.count(id) == 0; }),
+                    dispatched_.end());
+  for (const Attempt& attempt : attempts) {
     if (attempt.state != AttemptState::Dispatched) continue;
     if (std::find(dispatched_.begin(), dispatched_.end(), attempt.id) != dispatched_.end()) continue;
     Session* session = session_for_worker(attempt.worker, attempt.boot);
@@ -378,8 +454,8 @@ std::size_t LifecycleCoordinator::dispatch_pending(std::string& error) {
       continue;
     }
     if (!send_frame(*session, MessageType::COMMAND, payload)) {
-      // The outbound path is bounded: a failure here is accounted and the
-      // attempt stays dispatched rather than being silently dropped.
+      // The worker may or may not have received the command. Its session is closed
+      // and its lease fenced, which settles the attempt as an unknown outcome.
       ++stats_.dispatch_backpressure;
       continue;
     }
@@ -402,7 +478,8 @@ bool LifecycleCoordinator::persist(std::string& error) {
     return false;
   }
   ++stats_.saves;
-  last_saved_sequence_ = engine_->sequence();
+  // What was saved is the exported view, whatever the engine did in the meantime.
+  last_saved_sequence_ = state->sequence;
   return true;
 }
 
@@ -441,9 +518,9 @@ void LifecycleCoordinator::handle_hello(Session& session, const Frame& frame) {
     close_session(session, "unsupported protocol version");
     return;
   }
+  // A greeting names a worker but proves no lease. The session acts for a worker only
+  // after REGISTER_WORKER was accepted on it.
   session.hello_seen = true;
-  session.worker = hello.worker;
-  session.boot = hello.boot;
   session.epoch = engine_->epoch();
 
   Reply reply;
@@ -470,6 +547,19 @@ void LifecycleCoordinator::handle_register_worker(Session& session, const Frame&
                                                    "REGISTER_WORKER before HELLO")));
     return;
   }
+  const Session* holder = session_for_worker(registration.worker, WorkerBootId{});
+  if (session.registered || holder != nullptr) {
+    // One connection carries one lease. When either of two connections ended, the
+    // other would lose its lease or keep one nobody could fence.
+    ++stats_.frames_rejected;
+    static_cast<void>(send_reply(
+        session, session.registered
+                     ? rejected(OutcomeCode::CONFLICT, ReasonCode::ProtocolInvalidTransition,
+                                "this connection already registered a worker")
+                     : rejected(OutcomeCode::CONFLICT, ReasonCode::WorkerBootStale,
+                                "another live connection holds the lease of this worker")));
+    return;
+  }
   WorkerRegistration request;
   request.id = registration.worker;
   request.boot = registration.boot;
@@ -487,10 +577,17 @@ void LifecycleCoordinator::handle_register_worker(Session& session, const Frame&
     reply.set("coordinator_epoch", engine_->epoch().raw());
   }
   static_cast<void>(send_reply(session, reply));
+  if (change_taken_back_ && session.registered) {
+    session.worker = WorkerId{};
+    session.boot = WorkerBootId{};
+    session.registered = false;
+  }
 }
 
 void LifecycleCoordinator::handle_frame(Session& session, const Frame& frame, std::string& error) {
   static_cast<void>(error);
+  checkpoint_.reset();
+  change_taken_back_ = false;
   // Frames that can change durable lifecycle state ask for a durable write before
   // their acknowledgement leaves the process.
   switch (frame.type) {
@@ -518,6 +615,9 @@ void LifecycleCoordinator::handle_frame(Session& session, const Frame& frame, st
     case MessageType::ROLLBACK:
     case MessageType::SUPERSEDE_ROLLOUT:
       pending_durable_change_ = true;
+      if (!config_.state_path.empty() && config_.persist_on_change) {
+        checkpoint_ = engine_->checkpoint();
+      }
       break;
     default:
       pending_durable_change_ = false;
@@ -622,9 +722,7 @@ void LifecycleCoordinator::handle_frame(Session& session, const Frame& frame, st
                                                        "evidence frame is malformed")));
         return;
       }
-      if (frame.type == MessageType::PUBLISH_HEALTH) {
-        message.kind = EvidenceKind::ResidencyReady;
-      }
+
       EvidenceRecord record;
       record.kind = message.kind;
       record.verdict = message.verdict;
@@ -736,8 +834,10 @@ void LifecycleCoordinator::handle_frame(Session& session, const Frame& frame, st
       reply.set("sequence", engine_->sequence().raw());
       reply.set("snapshot_generation", engine_->snapshot_generation().raw());
       if (message.version.valid()) {
+        reply.outcome = OutcomeCode::NOT_FOUND;
         for (const ModelVersionRecord& record : engine_->all_versions()) {
           if (record.version != message.version) continue;
+          reply.outcome = OutcomeCode::Ok;
           reply.set("model_id", record.model.raw());
           reply.set("version_id", record.version.raw());
           reply.set("label", record.label);
@@ -753,6 +853,9 @@ void LifecycleCoordinator::handle_frame(Session& session, const Frame& frame, st
           reply.set("current_stage_id", record.current_stage.raw());
           reply.set("current_stage_generation", record.current_stage_generation.raw());
           break;
+        }
+        if (reply.outcome == OutcomeCode::NOT_FOUND) {
+          reply.add(ReasonCode::UnknownVersion, "version is not registered");
         }
       }
       if (message.scope.valid()) {
@@ -828,10 +931,10 @@ void LifecycleCoordinator::handle_frame(Session& session, const Frame& frame, st
       Decision decision = engine_->fence_worker(message.worker, message.boot, engine_->epoch(),
                                                 message.reason);
       static_cast<void>(send_reply(session, reply_from_decision(decision)));
-      if (decision.allowed()) {
+      if (decision.allowed() && !change_taken_back_) {
         for (auto& candidate : sessions_) {
           if (candidate == nullptr || !candidate->socket.valid()) continue;
-          if (candidate->worker != message.worker) continue;
+          if (!candidate->registered || candidate->worker != message.worker) continue;
           candidate->socket.close();
           ++stats_.sessions_closed;
         }
@@ -973,7 +1076,19 @@ void LifecycleCoordinator::handle_frame(Session& session, const Frame& frame, st
       // The coordinator reconciles durable lifecycle truth against the evidence
       // workers have actually published. Absent evidence is reported as absent.
       ReconciliationInput input;
-      for (const EvidenceRecord& record : engine_->all_evidence()) {
+      // The newest word of a publisher about a generation in a scope is the one that
+      // counts. Evidence arrives in publication order, so a later one replaces it.
+      std::map<std::tuple<EvidenceKind, WorkerId, WorkerBootId, ModelVersionId, ModelGeneration,
+                          ScopeId>,
+               const EvidenceRecord*>
+          newest;
+      const std::vector<EvidenceRecord> evidence = engine_->all_evidence();
+      for (const EvidenceRecord& record : evidence) {
+        newest[std::make_tuple(record.kind, record.worker, record.boot, record.subject.version,
+                               record.subject.model_generation, record.subject.scope)] = &record;
+      }
+      for (const auto& entry : newest) {
+        const EvidenceRecord& record = *entry.second;
         if (record.kind == EvidenceKind::Readiness || record.kind == EvidenceKind::ResidencyReady) {
           ResidencyObservation observation;
           observation.model = record.subject.model;

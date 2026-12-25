@@ -3,7 +3,8 @@
 include(CMakeFindDependencyMacro)
 
 # Model Lifecycle Fabric has no third-party runtime dependencies: it requires a
-# C++20 toolchain and the C++ standard library only.
+# C++20 toolchain, the C++ standard library and the thread library of the platform.
+find_dependency(Threads)
 set(ModelLifecycleFabric_VERSION "@PROJECT_VERSION@")
 set(ModelLifecycleFabric_PROTOCOL_VERSION "1")
 

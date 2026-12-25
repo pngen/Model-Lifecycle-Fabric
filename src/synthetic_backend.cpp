@@ -99,6 +99,10 @@ Decision SyntheticLifecycleBackend::activate(ReplicaId id) {
     return decision.add(ReasonCode::ReadinessMissing,
                         "a cold replica cannot become ready; warm it first");
   }
+  if (!replica->healthy) {
+    decision.set_outcome(OutcomeCode::Rejected);
+    return decision.add(ReasonCode::ReadinessMissing, "replica is not healthy");
+  }
   replica->resident = true;
   replica->ready = true;
   replica->draining = false;
@@ -226,6 +230,9 @@ std::optional<SyntheticReplica> SyntheticLifecycleBackend::replica(ReplicaId id)
 
 CommandResult SyntheticLifecycleBackend::execute(const CommandMessage& command) {
   CommandResult result;
+  // A decision starts out as a rejection. Every refusal below sets its own outcome; an
+  // executed command is accepted, or its performer would report it as failed.
+  result.decision.set_outcome(OutcomeCode::Accepted);
   switch (command.kind) {
     case AttemptKind::Warm: {
       // A warm request without an existing replica materialises one so that a
@@ -276,13 +283,17 @@ CommandResult SyntheticLifecycleBackend::execute(const CommandMessage& command) 
     case AttemptKind::PromoteReplicaGroup: {
       std::lock_guard<std::mutex> guard(mutex_);
       bool touched = false;
+      bool cold = false;
       for (auto& entry : replicas_) {
         SyntheticReplica& replica = entry.second;
         if (replica.model != command.model || replica.version != command.version) continue;
         if (replica.scope != command.scope) continue;
         if (replica.model_generation != command.model_generation) continue;
         if (!replica.healthy) continue;
-        replica.warm = true;
+        if (!replica.warm) {
+          cold = true;
+          continue;
+        }
         replica.resident = true;
         replica.ready = true;
         replica.draining = false;
@@ -291,6 +302,13 @@ CommandResult SyntheticLifecycleBackend::execute(const CommandMessage& command) 
         touched = true;
       }
       ++tick_;
+      if (!touched && cold) {
+        result.decision.set_outcome(OutcomeCode::Rejected);
+        result.decision.add(ReasonCode::ReadinessMissing,
+                            "a cold replica cannot become ready; warm it first");
+        result.detail = "a cold replica cannot become ready";
+        return result;
+      }
       result.effect_applied = touched;
       result.detail = touched ? "replicas activated" : "no matching replica was activatable";
       break;

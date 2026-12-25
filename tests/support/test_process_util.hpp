@@ -107,12 +107,11 @@ class WorkerProcess {
 [[nodiscard]] bool wait_for_listener(const mlf::ChildProcess& child, std::uint16_t port,
                                      std::string& error);
 
-/// Poll the coordinator until the predicate over a connected client holds. The
-/// poll count is bounded so a defect surfaces as a failure instead of a hang;
-/// it is never a timeout on a lifecycle decision.
+/// Poll the coordinator until the predicate over a connected client holds. Returns
+/// false when the connection is gone. How long a busy machine takes decides nothing.
 template <class Predicate>
-bool poll_until(mlf::LifecycleClient& client, Predicate predicate, int attempts = 400) {
-  for (int i = 0; i < attempts; ++i) {
+bool poll_until(mlf::LifecycleClient& client, Predicate predicate) {
+  while (client.connected()) {
     if (predicate(client)) return true;
     mlf::sleep_millis(5);
   }

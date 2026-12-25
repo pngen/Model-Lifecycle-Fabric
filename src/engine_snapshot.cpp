@@ -36,7 +36,9 @@ std::shared_ptr<const DurableState> LifecycleEngine::export_durable_state() cons
   std::lock_guard<std::mutex> guard(mutex_);
   auto state = std::make_shared<DurableState>();
   state->format_version = kStateFormatVersion;
-  state->generation = next_generation(impl_->state.snapshot_generation);
+  // Every view that leaves for storage is a snapshot of its own.
+  impl_->state.snapshot_generation = next_generation(impl_->state.snapshot_generation);
+  state->generation = impl_->state.snapshot_generation;
   state->epoch = impl_->state.epoch;
   state->sequence = impl_->state.sequence;
 
@@ -67,8 +69,8 @@ std::shared_ptr<const DurableState> LifecycleEngine::export_durable_state() cons
     WorkerLease lease = entry.second;
     // A worker's liveness is volatile. On load the lease is persisted as fenced
     // so that recovery cannot treat a dead boot as current.
+    if (!lease.fenced) lease.detail = "fenced by coordinator restart";
     lease.fenced = true;
-    lease.detail = "fenced by coordinator restart";
     state->worker_leases.emplace(entry.first, std::move(lease));
   }
 
@@ -192,12 +194,17 @@ Decision LifecycleEngine::import_durable_state(const DurableState& state, Coordi
       return decision.add(ReasonCode::ModelGenerationMismatch,
                           "durable version carries a zero generation");
     }
-    if (!version_labels.emplace(std::make_pair(record.model.raw(), record.label), record.version)
-             .second) {
-      decision.set_outcome(OutcomeCode::Rejected);
-      return decision.add(ReasonCode::DuplicateVersion,
-                          "durable version labels are not unique per model");
+    // Policy may let a new version take over the label of a retired one. Identities
+    // grow, so the later version is the one the label means.
+    const auto label_key = std::make_pair(record.model.raw(), record.label);
+    if (const auto holder = version_labels.find(label_key); holder != version_labels.end()) {
+      if (!state.versions.at(std::make_pair(record.model.raw(), holder->second.raw())).retired()) {
+        decision.set_outcome(OutcomeCode::Rejected);
+        return decision.add(ReasonCode::DuplicateVersion,
+                            "durable version labels are not unique per model");
+      }
     }
+    version_labels[label_key] = record.version;
   }
 
   CompatibilityRegistry compatibility(impl_->state.compatibility.max_facts());
@@ -288,7 +295,7 @@ Decision LifecycleEngine::import_durable_state(const DurableState& state, Coordi
     }
   }
 
-  std::uint64_t highest_evaluation = 0;
+  std::uint64_t highest_rollout = 0;
   for (const auto& entry : state.rollouts) {
     if (entry.first != entry.second.id.raw()) {
       decision.set_outcome(OutcomeCode::Rejected);
@@ -310,13 +317,13 @@ Decision LifecycleEngine::import_durable_state(const DurableState& state, Coordi
       return decision.add(ReasonCode::StageOrderViolation,
                           "durable rollout stage index is out of range");
     }
-    highest_evaluation = std::max(highest_evaluation, entry.second.generation.raw());
+    highest_rollout = std::max(highest_rollout, entry.first);
   }
   if (state.rollouts.size() > config_.bounds.max_rollouts) {
     decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
     return decision.add(ReasonCode::BoundsRolloutCount, "durable rollout count exceeds bounds");
   }
-  if (state.next_rollout_id <= highest_evaluation) {
+  if (state.next_rollout_id <= highest_rollout) {
     decision.set_outcome(OutcomeCode::Rejected);
     return decision.add(ReasonCode::RolloutGenerationMismatch,
                         "durable rollout allocator would regress");
@@ -369,10 +376,29 @@ Decision LifecycleEngine::import_durable_state(const DurableState& state, Coordi
     }
     attempts.emplace(entry.first, std::move(attempt));
   }
+
   if (attempts.size() > config_.bounds.max_attempts) {
     decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
     return decision.add(ReasonCode::BoundsAttemptCount, "durable attempt count exceeds bounds");
   }
+
+  // An allocator behind an identity that is already in use would hand it out twice.
+  std::uint64_t next_model_id = state.next_model_id;
+  std::uint64_t next_version_id = state.next_version_id;
+  std::uint64_t next_promotion_id = state.next_promotion_id;
+  std::uint64_t next_rollback_id = state.next_rollback_id;
+  std::uint64_t next_attempt_id = state.next_attempt_id;
+  const auto beyond = [](std::uint64_t& next, std::uint64_t used) {
+    if (next <= used) next = used + 1;
+  };
+  for (const auto& entry : state.models) beyond(next_model_id, entry.first);
+  for (const auto& entry : state.versions) {
+    beyond(next_version_id, entry.first.second);
+    beyond(next_promotion_id, entry.second.last_promotion.raw());
+    beyond(next_rollback_id, entry.second.last_rollback.raw());
+  }
+  for (std::uint64_t id : state.committed_promotions) beyond(next_promotion_id, id);
+  for (const auto& entry : attempts) beyond(next_attempt_id, entry.first);
 
   // --- apply --------------------------------------------------------------
   impl_->state.models = state.models;
@@ -395,14 +421,14 @@ Decision LifecycleEngine::import_durable_state(const DurableState& state, Coordi
   impl_->state.rollout_driver_boot.clear();
   impl_->state.committed_promotions = state.committed_promotions;
   impl_->state.committed_rollbacks = state.committed_rollbacks;
-  impl_->state.next_model_id = state.next_model_id;
-  impl_->state.next_version_id = state.next_version_id;
+  impl_->state.next_model_id = next_model_id;
+  impl_->state.next_version_id = next_version_id;
   impl_->state.next_rollout_id = state.next_rollout_id;
   impl_->state.next_stage_id = state.next_stage_id;
   impl_->state.next_cohort_id = state.next_cohort_id;
-  impl_->state.next_promotion_id = state.next_promotion_id;
-  impl_->state.next_rollback_id = state.next_rollback_id;
-  impl_->state.next_attempt_id = state.next_attempt_id;
+  impl_->state.next_promotion_id = next_promotion_id;
+  impl_->state.next_rollback_id = next_rollback_id;
+  impl_->state.next_attempt_id = next_attempt_id;
   impl_->state.next_worker_id = state.next_worker_id;
   impl_->state.next_evidence_id = state.next_evidence_id;
   impl_->state.next_evidence_generation = std::max(state.next_evidence_generation, state.sequence.raw() + 1);
@@ -412,6 +438,19 @@ Decision LifecycleEngine::import_durable_state(const DurableState& state, Coordi
   impl_->state.snapshot_generation = state.generation;
   impl_->bump_sequence();
   return decision;
+}
+
+std::shared_ptr<const void> LifecycleEngine::checkpoint() const {
+  std::lock_guard<std::mutex> guard(mutex_);
+  return std::make_shared<const detail::EngineState>(impl_->state);
+}
+
+void LifecycleEngine::restore(const std::shared_ptr<const void>& saved) {
+  std::lock_guard<std::mutex> guard(mutex_);
+  // A snapshot generation that was used for a failed save is not used again.
+  const SnapshotGeneration used = impl_->state.snapshot_generation;
+  impl_->state = *std::static_pointer_cast<const detail::EngineState>(saved);
+  impl_->state.snapshot_generation = used;
 }
 
 void LifecycleEngine::invalidate_volatile_state(std::string_view cause) {

@@ -194,6 +194,7 @@ Decision EvidenceStore::publish(const EvidenceRecord& record) {
   eviction_order_.emplace(record.generation.raw(), key);
   ++record_count_;
   watermark_ = record.generation;
+  latest_tick_ = std::max(latest_tick_, record.tick);
   return decision;
 }
 
@@ -369,14 +370,16 @@ std::size_t EvidenceStore::invalidate_model_generation(ModelVersionId version,
   return removed;
 }
 
-std::size_t EvidenceStore::invalidate_publisher_boot(WorkerBootId boot) {
+std::size_t EvidenceStore::invalidate_publisher_boot(WorkerBootId boot, WorkerId worker) {
   if (!boot.valid()) return 0;
   std::size_t removed = 0;
   for (auto it = records_.begin(); it != records_.end();) {
     auto& bucket = it->second;
     const auto keep = std::remove_if(bucket.begin(), bucket.end(),
-                                     [boot](const EvidenceRecord& record) {
-                                       return record.boot == boot;
+                                     [boot, worker](const EvidenceRecord& record) {
+                                       return record.boot == boot &&
+                                              (!worker.valid() || !record.worker.valid() ||
+                                               record.worker == worker);
                                      });
     const std::size_t removed_here = static_cast<std::size_t>(bucket.end() - keep);
     bucket.erase(keep, bucket.end());
@@ -452,6 +455,8 @@ bool EvidenceStore::restore(std::vector<EvidenceRecord> records, std::uint64_t d
   eviction_order_ = std::move(order);
   record_count_ = records.size();
   dropped_ = dropped;
+  latest_tick_ = 0;
+  for (const EvidenceRecord& record : records) latest_tick_ = std::max(latest_tick_, record.tick);
   watermark_ = EvidenceGeneration{};
   for (const auto& entry : records_) {
     if (!entry.second.empty() && entry.second.back().generation > watermark_) {

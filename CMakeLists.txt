@@ -20,9 +20,12 @@ option(MLF_ENABLE_SANITIZERS  "Build with AddressSanitizer where supported"     
 # component. Detecting it here turns a confusing link error into an actionable
 # message, and keeps the "unsupported in this environment" claim honest.
 if(MLF_ENABLE_SANITIZERS AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # CMake knows no implicit link directories for MSVC. The runtime lies in lib/x64
+    # of the toolset, which is on LIB in a developer environment.
+    get_filename_component(MLF_TOOLSET_DIR "${CMAKE_CXX_COMPILER}/../../../.." ABSOLUTE)
     find_library(MLF_ASAN_RUNTIME
         NAMES clang_rt.asan_dynamic-x86_64
-        PATHS ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES}
+        PATHS "${MLF_TOOLSET_DIR}/lib/x64" ENV LIB
         NO_DEFAULT_PATH)
     if(NOT MLF_ASAN_RUNTIME)
         message(FATAL_ERROR
@@ -153,6 +156,11 @@ target_include_directories(mlf
         ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 mlf_strict_compile_options(mlf)
+# The engine and the synthetic backend are guarded by mutexes. A static library
+# passes the thread library on to whoever links it.
+find_package(Threads REQUIRED)
+target_link_libraries(mlf PUBLIC Threads::Threads)
+
 if(WIN32)
     # Winsock is part of the public control-plane API, so it is a public link
     # requirement of the exported target on Windows.
@@ -238,6 +246,10 @@ if(MLF_BUILD_TESTS)
         MLF_COORDINATOR_BINARY="$<TARGET_FILE:mlf_coordinator>"
         MLF_BINARY_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     add_dependencies(mlf_test_multiprocess mlf_worker mlf_coordinator)
+    if(MLF_BUILD_CLI)
+        target_compile_definitions(mlf_test_multiprocess PRIVATE
+            MLF_CLI_BINARY="$<TARGET_FILE:mlf_cli>")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

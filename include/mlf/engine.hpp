@@ -586,6 +586,12 @@ class LifecycleEngine {
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+
+  /// The coordinator acknowledges a change only once it is durable. When the change
+  /// cannot be saved it is taken back with these two.
+  friend class LifecycleCoordinator;
+  [[nodiscard]] std::shared_ptr<const void> checkpoint() const;
+  void restore(const std::shared_ptr<const void>& saved);
   EngineConfig config_{};
   mutable std::mutex mutex_{};
 

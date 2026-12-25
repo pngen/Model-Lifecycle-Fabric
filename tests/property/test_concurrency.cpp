@@ -18,6 +18,7 @@ MLF_TEST(concurrency, simultaneous_reads_and_writes_keep_the_invariants) {
   std::atomic<bool> stop{false};
   std::atomic<int> conflicts{0};
   std::atomic<std::uint64_t> operations{0};
+  std::atomic<int> readers_started{0};
 
   const auto writer = [&](int index) {
     mlftest::Rng rng(static_cast<std::uint64_t>(index) + 1);
@@ -59,6 +60,7 @@ MLF_TEST(concurrency, simultaneous_reads_and_writes_keep_the_invariants) {
   };
 
   const auto reader = [&]() {
+    readers_started.fetch_add(1);
     while (!stop.load()) {
       const std::vector<AuthorityBinding> bindings = engine.all_authority_bindings();
       std::map<std::uint64_t, int> exclusive_per_scope;
@@ -87,7 +89,8 @@ MLF_TEST(concurrency, simultaneous_reads_and_writes_keep_the_invariants) {
   std::vector<std::thread> threads;
   for (int i = 0; i < 3; ++i) threads.emplace_back(writer, i);
   for (int i = 0; i < 3; ++i) threads.emplace_back(reader);
-  mlf::sleep_millis(150);
+  // Every reader has started and enough has happened, however long that takes.
+  while (readers_started.load() < 3 || operations.load() <= 700) mlf::sleep_millis(1);
   stop.store(true);
   for (std::thread& thread : threads) thread.join();
 

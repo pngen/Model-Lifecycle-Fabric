@@ -164,27 +164,13 @@ Decision LifecycleEngine::retire(const RetirementRequest& request) {
     return decision.add(ReasonCode::UnknownVersion, "version vanished during retirement");
   }
 
-  // Fence every remaining binding so no stale frame can find authority here.
-  for (auto& entry : impl_->state.authority.raw_mutable()) {
-    for (AuthorityBinding& binding : entry.second) {
-      if (binding.superseded) continue;
-      if (binding.model != record->model || binding.version != record->version) continue;
-      binding.superseded = true;
-    }
-  }
-  // Force the scope generations forward: any plan or frame that cited the old
-  // binding structure is now stale by construction.
-  for (const AuthorityBinding* binding :
-       impl_->state.authority.bindings_for_version(record->model, record->version)) {
-    impl_->state.scopes.touch(binding->scope);
-  }
-  for (auto& entry : impl_->state.rollouts) {
-    RolloutPlan& plan = entry.second;
-    if (plan.candidate != record->version) continue;
-    plan.superseded = true;
-    plan.stage_entered = false;
-    plan.updated_sequence = impl_->bump_sequence();
-  }
+  // Fence every remaining binding so no stale frame can find authority here, and
+  // force the generations of the scopes that lost one forward: any plan or frame that
+  // cited the old binding is stale by construction. Scopes this generation left long
+  // ago are not touched, and finished plans keep their history.
+  impl_->withdraw([record](const AuthorityBinding& binding) {
+    return binding.model == record->model && binding.version == record->version;
+  });
 
   Decision advanced = impl_->advance_lifecycle_to(*record, LifecycleState::RETIRED);
   if (!advanced.allowed()) return advanced;
@@ -221,12 +207,11 @@ Decision LifecycleEngine::revalidate(const RevalidationRequest& request) {
   impl_->state.evidence.invalidate_model_generation(record->version,
                                                     next_generation(record->generation));
   // Canary authority is withdrawn; only committed exclusive authority survives.
-  for (const AuthorityBinding* binding :
-       impl_->state.authority.bindings_for_version(record->model, record->version)) {
-    if (binding->superseded) continue;
-    if (binding->kind == AuthorityKind::Exclusive) continue;
-    impl_->state.authority.supersede_scope(binding->scope);
-  }
+  // Other generations in the same scopes keep what they hold.
+  impl_->withdraw([record](const AuthorityBinding& binding) {
+    return binding.model == record->model && binding.version == record->version &&
+           binding.kind != AuthorityKind::Exclusive;
+  });
   impl_->advance_lifecycle_to(*record, LifecycleState::REVALIDATION_REQUIRED);
   record->updated_sequence = impl_->bump_sequence();
 
@@ -251,6 +236,18 @@ AttemptOutcome LifecycleEngine::begin_attempt(const AttemptRequest& request) {
     outcome.decision = decision;
     return outcome;
   }
+  // Settled attempts are history. They give way, oldest first, or the runtime could
+  // request no side effect any more once enough of them had completed.
+  while (impl_->state.attempts.size() >= config_.bounds.max_attempts) {
+    const auto settled = std::find_if(
+        impl_->state.attempts.begin(), impl_->state.attempts.end(), [](const auto& entry) {
+          return entry.second.state == AttemptState::Completed ||
+                 entry.second.state == AttemptState::Failed ||
+                 entry.second.state == AttemptState::Abandoned;
+        });
+    if (settled == impl_->state.attempts.end()) break;
+    impl_->state.attempts.erase(settled);
+  }
   if (impl_->state.attempts.size() >= config_.bounds.max_attempts) {
     decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
     decision.add(ReasonCode::BoundsAttemptCount, "pending attempt bound reached");
@@ -274,9 +271,16 @@ AttemptOutcome LifecycleEngine::begin_attempt(const AttemptRequest& request) {
     outcome.decision = decision;
     return outcome;
   }
-  if (record->retired()) {
+  // Eviction is for retired generations and for nothing else; every other side effect
+  // needs one that is not retired.
+  if (record->retired() != (request.kind == AttemptKind::EvictRetired)) {
     decision.set_outcome(OutcomeCode::Rejected);
-    decision.add(ReasonCode::VersionRetired, "attempt targets a retired generation");
+    if (record->retired()) {
+      decision.add(ReasonCode::VersionRetired, "attempt targets a retired generation");
+    } else {
+      decision.add(ReasonCode::RetirementDependencyUnresolved,
+                   "only a retired generation may be evicted");
+    }
     outcome.decision = decision;
     return outcome;
   }
@@ -287,12 +291,21 @@ AttemptOutcome LifecycleEngine::begin_attempt(const AttemptRequest& request) {
     outcome.decision = decision;
     return outcome;
   }
+  if (request.artifact_generation.valid() &&
+      request.artifact_generation != record->artifact.generation) {
+    decision.set_outcome(OutcomeCode::STALE_PLAN);
+    decision.add(ReasonCode::ArtifactGenerationMismatch,
+                 "attempt targets a superseded artifact generation");
+    outcome.decision = decision;
+    return outcome;
+  }
   if (request.scope.valid() && impl_->state.scopes.find(request.scope) == nullptr) {
     decision.set_outcome(OutcomeCode::Rejected);
     decision.add(ReasonCode::UnknownScope, "attempt targets an unknown scope");
     outcome.decision = decision;
     return outcome;
   }
+  RolloutGeneration rollout_generation{};
   if (request.rollout.valid()) {
     const RolloutPlan* plan = impl_->rollout_of(request.rollout);
     if (plan == nullptr) {
@@ -308,6 +321,15 @@ AttemptOutcome LifecycleEngine::begin_attempt(const AttemptRequest& request) {
       outcome.decision = decision;
       return outcome;
     }
+    if (request.stage_generation.valid() &&
+        request.stage_generation != plan->current_stage_generation) {
+      decision.set_outcome(OutcomeCode::STALE_PLAN);
+      decision.add(ReasonCode::RolloutStageGenerationMismatch,
+                   "attempt targets a superseded stage generation");
+      outcome.decision = decision;
+      return outcome;
+    }
+    rollout_generation = plan->generation;
   }
 
   Attempt attempt;
@@ -325,7 +347,7 @@ AttemptOutcome LifecycleEngine::begin_attempt(const AttemptRequest& request) {
                                  ? impl_->state.scopes.find(request.scope)->generation
                                  : ScopeGeneration{};
   attempt.rollout = request.rollout;
-  attempt.rollout_generation = request.rollout_generation;
+  attempt.rollout_generation = rollout_generation;
   attempt.stage = request.stage;
   attempt.stage_generation = request.stage_generation;
   attempt.residency_generation = ResidencyGeneration(impl_->state.next_attempt_id);
@@ -368,8 +390,9 @@ Decision LifecycleEngine::complete_attempt(const CompletionRecord& completion) {
     return decision.add(ReasonCode::CoordinatorEpochStale,
                         "completion arrives from a superseded coordinator epoch");
   }
-  if (completion.worker.valid() &&
-      (completion.worker != attempt.worker || completion.boot != attempt.boot)) {
+  // An attempt a worker performs is settled by exactly that worker boot. A completion
+  // that names nobody does not qualify.
+  if (completion.worker != attempt.worker || completion.boot != attempt.boot) {
     decision.set_outcome(OutcomeCode::Rejected);
     return decision.add(ReasonCode::WorkerBootStale,
                         "completion originates from a boot that did not receive the attempt");
@@ -384,7 +407,8 @@ Decision LifecycleEngine::complete_attempt(const CompletionRecord& completion) {
     }
   }
   const ModelVersionRecord* record = impl_->version_of(attempt.model, attempt.version);
-  if (record == nullptr || record->retired()) {
+  if (record == nullptr ||
+      record->retired() != (attempt.kind == AttemptKind::EvictRetired)) {
     decision.set_outcome(OutcomeCode::Rejected);
     return decision.add(ReasonCode::VersionRetired,
                         "attempt subject is gone or retired; the completion is fenced");
@@ -516,18 +540,26 @@ std::vector<Finding> LifecycleEngine::reconcile(const ReconciliationInput& input
 
   // A residency lookup that never fabricates presence: an absent observation is
   // reported as absent, not as healthy.
-  const auto resident = [&input](ModelId model, ModelVersionId version,
-                                 ModelGeneration generation, ScopeId scope) {
+  // What a fenced boot reported before it was fenced proves nothing either.
+  const auto fenced_boot = [this](WorkerBootId boot) {
+    if (!boot.valid()) return false;
+    for (const auto& entry : impl_->state.workers) {
+      if (entry.second.fenced && entry.second.boot == boot) return true;
+    }
+    return false;
+  };
+  const auto resident = [&input, &fenced_boot](ModelId model, ModelVersionId version,
+                                               ModelGeneration generation, ScopeId scope) {
     for (const ResidencyObservation& observation : input.residency) {
       if (observation.model != model || observation.version != version) continue;
       if (observation.model_generation != generation) continue;
-      if (observation.scope != scope) continue;
+      if (observation.scope != scope || fenced_boot(observation.boot)) continue;
       if (observation.resident && observation.ready) return true;
     }
     for (const ReplicaObservation& observation : input.replicas) {
       if (observation.model != model || observation.version != version) continue;
       if (observation.model_generation != generation) continue;
-      if (observation.scope != scope) continue;
+      if (observation.scope != scope || fenced_boot(observation.boot)) continue;
       if (observation.resident && observation.ready) return true;
     }
     return false;
@@ -596,6 +628,17 @@ std::vector<Finding> LifecycleEngine::reconcile(const ReconciliationInput& input
   // 4. Replicas serving a generation that holds no authority where they run.
   for (const ReplicaObservation& observation : input.replicas) {
     if (!observation.resident && !observation.ready) continue;
+    // A canary, a split-traffic peer and a generation retained for rollback all belong
+    // where their binding is.
+    bool bound_here = false;
+    for (const AuthorityBinding* binding :
+         impl_->state.authority.live_bindings_for(observation.scope)) {
+      if (binding->model == observation.model && binding->version == observation.version &&
+          binding->model_generation == observation.model_generation) {
+        bound_here = true;
+      }
+    }
+    if (bound_here) continue;
     const AuthorityQueryResult query = [&]() {
       AuthorityQueryResult result;
       const std::vector<ScopeId> chain = impl_->state.scopes.chain(observation.scope);
@@ -655,6 +698,7 @@ std::vector<Finding> LifecycleEngine::reconcile(const ReconciliationInput& input
     for (const auto& bucket : impl_->state.evidence.raw_buckets()) {
       for (const EvidenceRecord& record : bucket.second) {
         if (record.boot != lease.boot) continue;
+        if (record.worker.valid() && record.worker != lease.id) continue;
         add(FindingKind::FencedWorkerStillPublishing, ReasonCode::EvidencePublisherBootStale,
             record.subject.scope, record.subject.model, record.subject.version,
             record.subject.model_generation,

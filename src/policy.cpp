@@ -31,6 +31,23 @@ Decision PolicySet::set_override(const ScopePolicyOverride& override_policy) {
     decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
     return decision.add(ReasonCode::BoundsEvidenceCount, "too many required evidence kinds");
   }
+  for (EvidenceKind kind : override_policy.additional_required_evidence) {
+    if (static_cast<std::size_t>(kind) >= kEvidenceKindCount) {
+      decision.set_outcome(OutcomeCode::Rejected);
+      return decision.add(ReasonCode::PolicyRequiresEvidence, "unknown evidence kind in override");
+    }
+  }
+  for (ScopeKind kind : override_policy.additional_promotable_scope_kinds) {
+    if (static_cast<std::size_t>(kind) >= kScopeKindCount) {
+      decision.set_outcome(OutcomeCode::Rejected);
+      return decision.add(ReasonCode::PolicyScopeNotTargetable, "unknown scope kind in override");
+    }
+  }
+  if (override_policy.max_active_generations_per_scope > 64) {
+    decision.set_outcome(OutcomeCode::Rejected);
+    return decision.add(ReasonCode::CoexistenceLimitExceeded,
+                        "max active generations per scope must be at most 64");
+  }
   ScopePolicyOverride normalized = override_policy;
   sort_unique_evidence(normalized.additional_required_evidence);
   sort_unique_scope_kinds(normalized.additional_promotable_scope_kinds);
@@ -68,8 +85,12 @@ LifecyclePolicy PolicySet::effective(const ScopeRegistry& scopes, ScopeId scope)
     for (EvidenceKind kind : override_policy.additional_required_evidence) {
       policy.globally_required_evidence.push_back(kind);
     }
-    for (ScopeKind kind : override_policy.additional_promotable_scope_kinds) {
-      policy.promotable_scope_kinds.push_back(kind);
+    // An empty list means that every kind is targetable. There is nothing to add to
+    // that, and adding a kind would forbid all the others.
+    if (!policy.promotable_scope_kinds.empty()) {
+      for (ScopeKind kind : override_policy.additional_promotable_scope_kinds) {
+        policy.promotable_scope_kinds.push_back(kind);
+      }
     }
     may_refine = override_policy.permits_child_override;
   }

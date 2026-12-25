@@ -32,6 +32,18 @@ std::size_t AuthorityTable::live_count() const noexcept {
   return total;
 }
 
+void AuthorityTable::drop_superseded() {
+  for (auto it = bindings_.begin(); it != bindings_.end();) {
+    std::vector<AuthorityBinding>& bindings = it->second;
+    bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
+                                  [](const AuthorityBinding& binding) {
+                                    return binding.superseded;
+                                  }),
+                   bindings.end());
+    it = bindings.empty() ? bindings_.erase(it) : std::next(it);
+  }
+}
+
 bool AuthorityTable::has_conflict() const {
   for (const auto& entry : bindings_) {
     std::size_t exclusive = 0;
@@ -74,14 +86,18 @@ Decision AuthorityTable::grant(const AuthorityBinding& binding, bool allow_coexi
         return decision.add(ReasonCode::PolicyDeniesCoexistence,
                             "scope already holds exclusive authority for another generation");
       }
+      // A retained binding is not authority, so it is nothing to coexist with.
       if (binding.kind != AuthorityKind::Exclusive &&
-          binding.kind != AuthorityKind::RollbackRetained && !allow_coexistence) {
+          binding.kind != AuthorityKind::RollbackRetained &&
+          current.kind != AuthorityKind::RollbackRetained && !allow_coexistence) {
         decision.set_outcome(OutcomeCode::CONFLICT);
         return decision.add(ReasonCode::PolicyDeniesCoexistence,
                             "policy does not permit coexistence in this scope");
       }
     }
-  } else if (size() >= max_bindings_) {
+  }
+  if (size() >= max_bindings_) drop_superseded();
+  if (size() >= max_bindings_) {
     decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
     return decision.add(ReasonCode::BoundsHistoryCount, "authority binding bound reached");
   }
@@ -111,6 +127,8 @@ Decision AuthorityTable::replace_exclusive(const AuthorityBinding& binding,
         }
       }
       decision = Decision(OutcomeCode::Accepted);
+      // The binding just superseded gives its place to the replacement.
+      if (size() >= max_bindings_) drop_superseded();
       bindings_[replacement.scope.raw()].push_back(replacement);
       return decision;
     }

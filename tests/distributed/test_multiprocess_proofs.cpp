@@ -1,8 +1,10 @@
 // REAL multiprocess proofs over loopback TCP with genuine OS processes.
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "mlf/client.hpp"
+#include "mlf/process.hpp"
 
 #include "mlf_test.hpp"
 #include "scenario.hpp"
@@ -350,3 +352,73 @@ MLF_TEST(multiprocess, a_corrupt_state_file_prevents_startup) {
   coordinator.stop();
   mlftest::remove_file(state_path);
 }
+
+// ---------------------------------------------------------------------------
+// The programs themselves
+// ---------------------------------------------------------------------------
+namespace {
+
+/// Run a program to its natural end and return its exit code.
+int run_program(const std::string& program, const std::vector<std::string>& arguments) {
+  ChildProcess child;
+  std::string error;
+  if (!ChildProcess::spawn(program, arguments, child, error)) throw mlftest::Failure(error);
+  int code = -1;
+  if (child.wait(code) != ChildState::Exited) throw mlftest::Failure("abnormal exit");
+  return code;
+}
+
+}  // namespace
+
+MLF_TEST(multiprocess, a_worker_refuses_a_scope_list_it_cannot_read) {
+  MLF_CHECK_EQ(run_program(mlftest::worker_binary(),
+                           {"--host", "127.0.0.1", "--port", "1", "--scopes", "1,x"}),
+               2);
+}
+
+#ifdef MLF_CLI_BINARY
+MLF_TEST(multiprocess, the_cli_answers_for_the_scope_it_was_asked_about) {
+  mlftest::CoordinatorProcess coordinator;
+  std::string error;
+  MLF_CHECK_MSG(coordinator.start("", error), error);
+  LifecycleClient client;
+  MLF_CHECK(client.connect("127.0.0.1", coordinator.port(), error));
+  RemoteModel remote;
+  MLF_CHECK_MSG(register_model(client, "cli-llm", remote, error), error);
+  MLF_CHECK(publish_compatibility(client, remote.version, error));
+  RegisterScopeMessage scope;
+  scope.path = "global/cluster:c1";
+  const Reply registered = client.call(scope, error);
+  MLF_CHECK(registered.ok());
+  PromotionMessage promotion;
+  promotion.request.model = ModelId(remote.model);
+  promotion.request.candidate = ModelVersionId(remote.version);
+  promotion.request.environment_key = "multiprocess";
+  promotion.request.scope = ScopeId(registered.u64("scope_id"));
+  promotion.request.request_immediate_cutover = true;
+  MLF_CHECK(client.call(promotion, error).ok());
+  const std::string endpoint = "127.0.0.1:" + std::to_string(coordinator.port());
+  const auto authority = [&endpoint](const std::string& path) {
+    return run_program(MLF_CLI_BINARY,
+                       {"authority", "--endpoint", endpoint, "--scope", path});
+  };
+  MLF_CHECK_EQ(authority("global/cluster:c1"), 0);
+  // Nothing serves the root, and an unknown scope is neither answered nor created.
+  MLF_CHECK_EQ(authority("global"), 1);
+  MLF_CHECK_EQ(authority("global/cluster:missing"), 1);
+  MLF_CHECK_EQ(client.call(QueryStateMessage{}, error).u64("scopes"), 2u);
+  client.close();
+  coordinator.stop();
+}
+
+MLF_TEST(multiprocess, the_cli_refuses_a_number_it_cannot_represent) {
+  MLF_CHECK_EQ(run_program(MLF_CLI_BINARY, {"host", "--version-id", "18446744073709551617"}), 2);
+}
+
+MLF_TEST(multiprocess, an_argument_that_ends_in_a_backslash_stays_one_argument) {
+  // Were the closing quote escaped, the two arguments behind it would be swallowed and
+  // the malformed number among them would go unnoticed.
+  MLF_CHECK_EQ(run_program(MLF_CLI_BINARY, {"host", "--name", "C:\\models\\", "--model-id", "x"}),
+               2);
+}
+#endif

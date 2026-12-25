@@ -3,6 +3,7 @@
 // Owns durable lifecycle state, the framed TCP control plane, and the
 // coordinator epoch. Restarting this process advances the epoch and invalidates
 // every volatile authority it previously held.
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -22,14 +23,10 @@ void usage() {
 }
 
 bool parse_u64(const char* text, std::uint64_t& out) {
-  if (text == nullptr || *text == '\0') return false;
-  std::uint64_t value = 0;
-  for (const char* cursor = text; *cursor != '\0'; ++cursor) {
-    if (*cursor < '0' || *cursor > '9') return false;
-    value = value * 10u + static_cast<std::uint64_t>(*cursor - '0');
-  }
-  out = value;
-  return true;
+  if (text == nullptr) return false;
+  const char* end = text + std::strlen(text);
+  const auto parsed = std::from_chars(text, end, out);
+  return parsed.ec == std::errc() && parsed.ptr == end && end != text;
 }
 
 }  // namespace
@@ -75,7 +72,10 @@ int main(int argc, char** argv) {
     } else if (std::strcmp(argument, "--port-file") == 0) {
       port_file = value;
     } else if (std::strcmp(argument, "--poll-ms") == 0) {
-      if (!parse_u64(value, parsed)) return 2;
+      if (!parse_u64(value, parsed) || parsed > 60000) {
+        std::fprintf(stderr, "mlf_coordinator: --poll-ms must be 0..60000\n");
+        return 2;
+      }
       config.poll_timeout_millis = static_cast<int>(parsed);
     } else {
       std::fprintf(stderr, "mlf_coordinator: unknown option %s\n", argument);
@@ -98,6 +98,11 @@ int main(int argc, char** argv) {
     std::ofstream stream(port_file, std::ios::trunc);
     stream << coordinator.port();
     stream.flush();
+    if (!stream) {
+      std::fprintf(stderr, "mlf_coordinator: cannot write the port file %s\n", port_file.c_str());
+      coordinator.stop();
+      return 1;
+    }
   }
   std::printf("mlf_coordinator listening on %s:%u epoch=%llu\n", config.bind_address.c_str(),
               static_cast<unsigned>(coordinator.port()),
@@ -106,14 +111,14 @@ int main(int argc, char** argv) {
 
   std::string loop_error;
   if (!coordinator.run(loop_error)) {
-    if (!loop_error.empty()) {
-      std::fprintf(stderr, "mlf_coordinator: %s\n", loop_error.c_str());
-      coordinator.stop();
-      return 1;
-    }
+    std::fprintf(stderr, "mlf_coordinator: %s\n",
+                 loop_error.empty() ? "the control loop failed" : loop_error.c_str());
+    coordinator.stop();
+    return 1;
   }
   std::string persist_error;
-  static_cast<void>(coordinator.persist(persist_error));
+  const bool saved = coordinator.persist(persist_error);
+  if (!saved) std::fprintf(stderr, "mlf_coordinator: %s\n", persist_error.c_str());
   coordinator.stop();
-  return 0;
+  return saved ? 0 : 1;
 }

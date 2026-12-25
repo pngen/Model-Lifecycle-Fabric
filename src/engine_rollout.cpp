@@ -1,6 +1,7 @@
 #include "engine_impl.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace mlf {
 namespace {
@@ -32,6 +33,41 @@ std::uint32_t stage_blast_radius(const RolloutPlan& plan, const StageDefinition&
   return total > 100u ? 100u : total;
 }
 
+/// True when a cohort of the stage moves more than its own ceiling. A cohort
+/// without one inherits the ceiling of the plan.
+bool cohort_radius_exceeded(const RolloutPlan& plan, const StageDefinition& stage) {
+  for (CohortId cohort_id : stage.cohorts) {
+    const CohortDefinition* cohort = plan.cohort(cohort_id);
+    if (cohort == nullptr || cohort->max_blast_radius_percent == 0) continue;
+    const std::uint32_t share =
+        cohort->traffic_percent != 0 ? cohort->traffic_percent : 100u;
+    if (share > cohort->max_blast_radius_percent) return true;
+  }
+  return false;
+}
+
+/// Reasons retained on a stage record. A record with more could not be read back
+/// from the durable state.
+constexpr std::size_t kMaxStageReasons = 64;
+
+/// Criteria a stage may carry per list, and evidence requirements it may name.
+constexpr std::size_t kMaxStageCriteria = 64;
+
+/// True when the request itself has no standing: it is stale, fenced, or about a
+/// stage that is not open. Such a request commits nothing, not even a failure.
+bool lacks_standing(const Decision& gate) {
+  for (ReasonCode code :
+       {ReasonCode::RolloutSuperseded, ReasonCode::RolloutAlreadyComplete,
+        ReasonCode::StageOrderViolation, ReasonCode::RolloutStageGenerationMismatch,
+        ReasonCode::StageCompletionDuplicate, ReasonCode::CoordinatorEpochStale,
+        ReasonCode::CoordinatorEpochMismatch, ReasonCode::WorkerUnknown,
+        ReasonCode::WorkerBootStale, ReasonCode::RolloutPlanStale, ReasonCode::UnknownScope,
+        ReasonCode::ScopeGenerationMismatch, ReasonCode::UnknownVersion}) {
+    if (gate.has(code)) return true;
+  }
+  return false;
+}
+
 void raise(Decision& decision, OutcomeCode code) {
   // Stage decisions use a small fixed severity ordering.
   const auto rank = [](OutcomeCode value) {
@@ -56,6 +92,81 @@ void raise(Decision& decision, OutcomeCode code) {
 }
 
 }  // namespace
+
+Decision LifecycleEngine::Impl::check_stage_entry(const RolloutPlan& plan,
+                                                  const StageDefinition& stage,
+                                                  const ModelVersionRecord& record,
+                                                  std::size_t reserved) const {
+  Decision decision(OutcomeCode::CANARY_ALLOWED);
+  const auto refuse = [&decision](ReasonCode code, std::string detail_text) {
+    if (decision.outcome() == OutcomeCode::CANARY_ALLOWED) {
+      decision.set_outcome(OutcomeCode::CANARY_BLOCKED);
+    }
+    detail::clamp_detail(detail_text);
+    decision.add(code, std::move(detail_text));
+  };
+  const LifecyclePolicy root_policy = state.policy.effective(state.scopes, plan.root_scope);
+  const std::uint32_t radius = stage_blast_radius(plan, stage);
+  if (radius > plan.max_blast_radius_percent || radius > root_policy.max_blast_radius_percent ||
+      cohort_radius_exceeded(plan, stage)) {
+    refuse(ReasonCode::BlastRadiusExceeded, "stage blast radius exceeds the authorized ceiling");
+  }
+  const std::vector<ScopeId> scopes = stage_scopes(plan, stage);
+  if (!state.authority.has_room(reserved + scopes.size())) {
+    decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
+    decision.add(ReasonCode::BoundsHistoryCount, "authority binding bound reached");
+  }
+  for (ScopeId scope : scopes) {
+    const ScopeRecord* scope_record = state.scopes.find(scope);
+    if (scope_record == nullptr) {
+      refuse(ReasonCode::UnknownScope, "stage scope is not registered");
+      continue;
+    }
+    const LifecyclePolicy policy = state.policy.effective(state.scopes, scope);
+    if (!policy.promotable_scope_kinds.empty() &&
+        std::find(policy.promotable_scope_kinds.begin(), policy.promotable_scope_kinds.end(),
+                  scope_record->kind) == policy.promotable_scope_kinds.end()) {
+      refuse(ReasonCode::PolicyScopeNotTargetable,
+             "policy does not permit promotion into " + scope_record->path);
+    }
+    if (stage.require_residency_before_entry || policy.require_residency_before_stage_entry) {
+      EvidenceRequirement requirement;
+      requirement.kind = EvidenceKind::ResidencyReady;
+      requirement.required_verdict = EvidenceVerdict::Satisfied;
+      requirement.require_exact_subject = true;
+      const Decision residency =
+          check_evidence_list({requirement}, version_subject(record, scope));
+      for (const Reason& reason : residency.reasons()) {
+        refuse(ReasonCode::ResidencyNotResident, reason.detail);
+      }
+    }
+    // Entering a stage adds the candidate to every generation that serves the scope.
+    std::set<std::pair<std::uint64_t, std::uint64_t>> others;
+    bool displaces = false;
+    for (const AuthorityBinding* binding : state.authority.live_bindings_for(scope)) {
+      if (binding->kind == AuthorityKind::RollbackRetained) continue;
+      if (binding->version == record.version && binding->model_generation == record.generation) {
+        continue;
+      }
+      others.emplace(binding->version.raw(), binding->model_generation.raw());
+      if (binding->kind == AuthorityKind::Exclusive) displaces = true;
+    }
+    if (others.size() + 1 > policy.max_active_generations_per_scope) {
+      refuse(ReasonCode::CoexistenceLimitExceeded,
+             "policy permits no further generation in " + scope_record->path);
+    }
+    if (!others.empty() && !policy.allow_split_traffic) {
+      refuse(ReasonCode::PolicyDeniesCoexistence,
+             "policy forbids split traffic in " + scope_record->path);
+    }
+    if (displaces && policy.require_rollback_target && !plan.rollback_target.valid()) {
+      refuse(ReasonCode::RollbackTargetRequired,
+             "the plan replaces a serving generation without naming a rollback target");
+    }
+  }
+  decision.normalize();
+  return decision;
+}
 
 Decision LifecycleEngine::create_rollout(const RolloutPlanRequest& request, RolloutId& out,
                                          RolloutGeneration& generation) {
@@ -138,6 +249,35 @@ Decision LifecycleEngine::create_rollout(const RolloutPlanRequest& request, Roll
     decision.set_outcome(OutcomeCode::Rejected);
     return decision.add(ReasonCode::BlastRadiusExceeded,
                         "plan blast radius exceeds the policy ceiling");
+  }
+  if (request.rollback_target.valid()) {
+    const ModelVersionRecord* target = impl_->version_of(request.model, request.rollback_target);
+    const Reason target_fault =
+        impl_->rollback_target_fault(target, request.rollback_target_generation);
+    if (target_fault.code != ReasonCode::None) {
+      decision.set_outcome(target_fault.code == ReasonCode::ModelGenerationMismatch
+                               ? OutcomeCode::STALE_PLAN
+                               : OutcomeCode::Rejected);
+      return decision.add(target_fault);
+    }
+    if (target->version == record->version) {
+      decision.set_outcome(OutcomeCode::Rejected);
+      return decision.add(ReasonCode::RollbackTargetRequired,
+                          "the candidate cannot be its own rollback target");
+    }
+  }
+  if (request.previous.valid()) {
+    const ModelVersionRecord* previous = impl_->version_of(request.model, request.previous);
+    if (previous == nullptr) {
+      decision.set_outcome(OutcomeCode::Rejected);
+      return decision.add(ReasonCode::UnknownVersion, "previous generation is not registered");
+    }
+    if (request.previous_generation.valid() &&
+        request.previous_generation != previous->generation) {
+      decision.set_outcome(OutcomeCode::STALE_PLAN);
+      return decision.add(ReasonCode::ModelGenerationMismatch,
+                          "plan cites a superseded previous generation");
+    }
   }
   if (request.cohorts.empty() || request.stages.empty()) {
     decision.set_outcome(OutcomeCode::Rejected);
@@ -241,9 +381,9 @@ Decision LifecycleEngine::create_rollout(const RolloutPlanRequest& request, Roll
     std::sort(cohort.scopes.begin(), cohort.scopes.end());
     cohort.scopes.erase(std::unique(cohort.scopes.begin(), cohort.scopes.end()),
                         cohort.scopes.end());
-    if (cohort.traffic_percent > 100) {
+    if (cohort.traffic_percent > 100 || cohort.max_blast_radius_percent > 100) {
       decision.set_outcome(OutcomeCode::Rejected);
-      return decision.add(ReasonCode::BlastRadiusExceeded, "cohort traffic percent exceeds 100");
+      return decision.add(ReasonCode::BlastRadiusExceeded, "cohort percentage exceeds 100");
     }
     plan.cohorts.push_back(std::move(cohort));
   }
@@ -279,11 +419,30 @@ Decision LifecycleEngine::create_rollout(const RolloutPlanRequest& request, Roll
     stage.required_evidence = spec.required_evidence;
     stage.acceptance = spec.acceptance;
     stage.failure = spec.failure;
+    if (stage.required_evidence.size() > kMaxStageCriteria ||
+        stage.acceptance.size() > kMaxStageCriteria || stage.failure.size() > kMaxStageCriteria) {
+      decision.set_outcome(OutcomeCode::BOUNDS_EXCEEDED);
+      return decision.add(ReasonCode::BoundsEvidenceCount, "stage carries too many criteria");
+    }
     for (const EvidenceRequirement& requirement : stage.required_evidence) {
-      if (static_cast<std::size_t>(requirement.kind) >= kEvidenceKindCount) {
+      if (static_cast<std::size_t>(requirement.kind) >= kEvidenceKindCount ||
+          static_cast<std::uint8_t>(requirement.required_verdict) > 2) {
         decision.set_outcome(OutcomeCode::Rejected);
         return decision.add(ReasonCode::ProtocolUnknownType, "stage requires an unknown evidence "
                                                              "kind");
+      }
+    }
+    for (const std::vector<Criterion>* criteria : {&stage.acceptance, &stage.failure}) {
+      for (const Criterion& criterion : *criteria) {
+        // A threshold that is not a number compares false with everything, so a
+        // failure criterion built on it could never trip.
+        if (static_cast<std::size_t>(criterion.kind) >= kEvidenceKindCount ||
+            static_cast<std::uint8_t>(criterion.comparison) > 1 ||
+            !std::isfinite(criterion.threshold)) {
+          decision.set_outcome(OutcomeCode::Rejected);
+          return decision.add(ReasonCode::ProtocolUnknownType,
+                              "stage criterion has an unknown kind, comparison or threshold");
+        }
       }
     }
     plan.stages.push_back(std::move(stage));
@@ -337,6 +496,21 @@ Decision LifecycleEngine::begin_rollout(const RolloutProgressRequest& request) {
     decision.set_outcome(OutcomeCode::CONFLICT);
     return decision.add(ReasonCode::StageOrderViolation, "rollout did not begin at the first stage");
   }
+  if (request.stage.valid() && request.stage != plan->stages[0].id) {
+    decision.set_outcome(OutcomeCode::CONFLICT);
+    return decision.add(ReasonCode::StageOrderViolation,
+                        "request names a stage that is not the first stage");
+  }
+  if (request.stage_generation.valid() &&
+      request.stage_generation != plan->current_stage_generation) {
+    decision.set_outcome(OutcomeCode::STALE_PLAN);
+    return decision.add(ReasonCode::RolloutStageGenerationMismatch,
+                        "request cites a superseded stage generation");
+  }
+  if (const Decision scope = impl_->check_scope(plan->root_scope, request.scope_generation);
+      !scope.allowed()) {
+    return scope;
+  }
   const detail::PlanStaleness staleness = impl_->check_plan_bindings(*plan);
   if (staleness.stale) {
     decision.set_outcome(OutcomeCode::STALE_PLAN);
@@ -349,11 +523,8 @@ Decision LifecycleEngine::begin_rollout(const RolloutProgressRequest& request) {
   }
   const StageDefinition& stage = plan->stages[0];
   const std::vector<ScopeId> scopes = stage_scopes(*plan, stage);
-  const LifecyclePolicy effective =
-      impl_->state.policy.effective(impl_->state.scopes, plan->root_scope);
-
-  const bool residency_required =
-      stage.require_residency_before_entry || effective.require_residency_before_stage_entry;
+  const Decision entry = impl_->check_stage_entry(*plan, stage, *record, 0);
+  if (!entry.allowed()) return entry;
   for (ScopeId scope : scopes) {
     const EvidenceSubject subject = impl_->version_subject(*record, scope);
     Decision evidence = impl_->check_evidence_list(stage.required_evidence, subject);
@@ -362,21 +533,6 @@ Decision LifecycleEngine::begin_rollout(const RolloutProgressRequest& request) {
       for (const Reason& reason : evidence.reasons()) decision.add(reason);
       decision.normalize();
       return decision;
-    }
-    if (residency_required) {
-      EvidenceRequirement requirement;
-      requirement.kind = EvidenceKind::ResidencyReady;
-      requirement.required_verdict = EvidenceVerdict::Satisfied;
-      requirement.require_exact_subject = true;
-      Decision residency = impl_->check_evidence_list({requirement}, subject);
-      if (!residency.allowed()) {
-        decision.set_outcome(OutcomeCode::CANARY_BLOCKED);
-        for (const Reason& reason : residency.reasons()) {
-          decision.add(ReasonCode::ResidencyNotResident, reason.detail);
-        }
-        decision.normalize();
-        return decision;
-      }
     }
   }
 
@@ -500,7 +656,8 @@ Decision LifecycleEngine::evaluate_stage_advance_locked(const RolloutProgressReq
   }
   if (stage != nullptr) {
     const std::uint32_t radius = stage_blast_radius(*plan, *stage);
-    if (radius > plan->max_blast_radius_percent || radius > effective.max_blast_radius_percent) {
+    if (radius > plan->max_blast_radius_percent || radius > effective.max_blast_radius_percent ||
+        cohort_radius_exceeded(*plan, *stage)) {
       fault(OutcomeCode::STAGE_ADVANCE_BLOCKED, ReasonCode::BlastRadiusExceeded,
             "stage blast radius exceeds the authorized ceiling");
     }
@@ -514,7 +671,8 @@ Decision LifecycleEngine::evaluate_stage_advance_locked(const RolloutProgressReq
     const std::vector<ScopeId> scopes = stage_scopes(*plan, *stage);
     for (ScopeId scope : scopes) {
       const EvidenceSubject subject = impl_->stage_subject(*record, *plan, *stage, scope);
-      if (effective.require_evidence_for_stage_advance) {
+      if (impl_->state.policy.effective(impl_->state.scopes, scope)
+              .require_evidence_for_stage_advance) {
         Decision evidence = impl_->check_evidence_list(stage->required_evidence, subject);
         if (!evidence.allowed()) {
           for (const Reason& reason : evidence.reasons()) {
@@ -554,6 +712,21 @@ Decision LifecycleEngine::evaluate_stage_advance_locked(const RolloutProgressReq
         }
       }
     }
+    // Advancing commits this stage and enters the next one in the same step, so the
+    // entry conditions of the next stage are conditions of the advance.
+    if (const StageDefinition* next =
+            plan->live() ? plan->stage_at(plan->current_stage_index + 1) : nullptr;
+        next != nullptr) {
+      const Decision entry = impl_->check_stage_entry(*plan, *next, *record, scopes.size());
+      for (const Reason& reason : entry.reasons()) {
+        fault(entry.outcome() == OutcomeCode::BOUNDS_EXCEEDED ? OutcomeCode::BOUNDS_EXCEEDED
+                                                              : OutcomeCode::STAGE_ADVANCE_BLOCKED,
+              reason.code, "next stage: " + reason.detail);
+      }
+    } else if (!impl_->state.authority.has_room(scopes.size())) {
+      fault(OutcomeCode::BOUNDS_EXCEEDED, ReasonCode::BoundsHistoryCount,
+            "authority binding bound reached");
+    }
   }
 
   local.set("rollout_id", plan->id.raw());
@@ -590,7 +763,8 @@ Decision LifecycleEngine::advance_stage(const RolloutProgressRequest& request) {
   RolloutPlan* plan = impl_->rollout_mut(request.rollout);
   if (plan == nullptr) return gate;
 
-  const bool stage_failed = gate.has(ReasonCode::StageFailureThresholdExceeded);
+  const bool stage_failed =
+      gate.has(ReasonCode::StageFailureThresholdExceeded) && !lacks_standing(gate);
   if (!gate.allowed() && !stage_failed) return gate;
 
   ModelVersionRecord* record = impl_->version_mut(plan->model, plan->candidate);
@@ -610,18 +784,30 @@ Decision LifecycleEngine::advance_stage(const RolloutProgressRequest& request) {
     failed.decided_sequence = impl_->bump_sequence();
     failed.decision = StageDecision::Failed;
     failed.reasons = gate.reasons();
+    if (failed.reasons.size() > kMaxStageReasons) failed.reasons.resize(kMaxStageReasons);
     plan->history.push_back(std::move(failed));
     plan->failed = true;
+    plan->stage_entered = false;
     plan->updated_sequence = impl_->bump_sequence();
-    impl_->state.authority.supersede_rollout(plan->id, plan->generation);
-    impl_->advance_lifecycle_to(*record, LifecycleState::CANARY_FAILED);
-    record->updated_sequence = impl_->bump_sequence();
 
-    const LifecyclePolicy effective =
-        impl_->state.policy.effective(impl_->state.scopes, plan->root_scope);
     Decision decision(OutcomeCode::STAGE_ADVANCE_BLOCKED);
     for (const Reason& reason : gate.reasons()) decision.add(reason);
+    const LifecyclePolicy effective =
+        impl_->state.policy.effective(impl_->state.scopes, plan->root_scope);
+    bool rolled_back = false;
     if (effective.allow_automatic_rollback) {
+      // Every scope the candidate reached through this plan is taken back. The
+      // engine mutex is already held, so the gate and the commit run in the same
+      // transaction as the stage failure they respond to.
+      std::vector<ScopeId> reached;
+      for (const AuthorityBinding* binding :
+           impl_->state.authority.bindings_for_version(plan->model, plan->candidate)) {
+        if (binding->superseded || binding->rollout != plan->id) continue;
+        if (binding->kind == AuthorityKind::RollbackRetained) continue;
+        reached.push_back(binding->scope);
+      }
+      std::sort(reached.begin(), reached.end());
+      reached.erase(std::unique(reached.begin(), reached.end()), reached.end());
       RollbackRequest rollback;
       rollback.model = plan->model;
       rollback.candidate = plan->candidate;
@@ -630,51 +816,38 @@ Decision LifecycleEngine::advance_stage(const RolloutProgressRequest& request) {
       rollback.rollout_generation = plan->generation;
       rollback.target = plan->rollback_target;
       rollback.target_generation = plan->rollback_target_generation;
-      rollback.scope = plan->root_scope;
-      rollback.scope_generation = plan->root_scope_generation;
       rollback.policy_generation = effective.generation;
       rollback.epoch = request.epoch;
       rollback.worker = request.worker;
       rollback.boot = request.boot;
       rollback.automatic = true;
       rollback.detail = "policy-authorized automatic rollback after stage failure";
-      {
-        // The engine mutex is already held here, so the rollback runs through
-        // the unlocked evaluation core and commits in the same transaction as
-        // the stage failure it responds to.
-        Decision allowed = evaluate_rollback_locked(rollback, nullptr);
-        if (allowed.allowed()) {
-          const ModelVersionRecord* target = impl_->version_of(plan->model, rollback.target);
-          if (target != nullptr) {
-            const RollbackId id(impl_->state.next_rollback_id);
-            const RollbackGeneration generation = next_generation(record->rollback_generation);
-            impl_->state.authority.supersede_scope(plan->root_scope);
-            impl_->grant_authority(*record, plan->root_scope, AuthorityKind::Exclusive, nullptr,
-                                   nullptr, PromotionId{}, PromotionGeneration{}, id, generation,
-                                   true, rollback.target, rollback.target_generation);
-            ModelVersionRecord* target_mut = impl_->version_mut(plan->model, rollback.target);
-            if (target_mut != nullptr) {
-              impl_->advance_lifecycle_to(*target_mut, LifecycleState::CURRENT);
-              target_mut->updated_sequence = impl_->bump_sequence();
-            }
-            record->last_rollback = id;
-            record->rollback_generation = generation;
-            plan->last_rollback = id;
-            plan->last_rollback_generation = generation;
-            impl_->state.next_rollback_id = id.raw() + 1;
-            impl_->state.committed_rollbacks.emplace(plan->id.raw(), generation.raw());
-            impl_->advance_lifecycle_to(*record, LifecycleState::ROLLED_BACK);
-            impl_->state.scopes.touch(plan->root_scope);
-            decision.set_outcome(OutcomeCode::ROLLBACK_ALLOWED);
-          }
-        } else {
-          for (const Reason& reason : allowed.reasons()) decision.add(reason);
-        }
+      rolled_back = !reached.empty();
+      for (ScopeId scope : reached) {
+        rollback.scope = scope;
+        const Decision allowed = evaluate_rollback_locked(rollback, nullptr);
+        if (allowed.allowed()) continue;
+        rolled_back = false;
+        for (const Reason& reason : allowed.reasons()) decision.add(reason);
       }
-    } else {
+      if (rolled_back) {
+        impl_->advance_lifecycle_to(*record, LifecycleState::CANARY_FAILED);
+        ModelVersionRecord* target = impl_->version_mut(plan->model, plan->rollback_target);
+        static_cast<void>(impl_->commit_rollback(*record, *target, reached, plan));
+        decision.set_outcome(OutcomeCode::ROLLBACK_ALLOWED);
+      }
+    }
+    if (!rolled_back) {
+      // The canary share ends with the failure. Scopes earlier stages committed keep
+      // resolving to this generation until the rollback decision takes them back.
+      impl_->withdraw_overlays(*plan);
+      impl_->advance_lifecycle_to(*record, LifecycleState::CANARY_FAILED);
+      record->updated_sequence = impl_->bump_sequence();
       decision.set_outcome(OutcomeCode::ROLLBACK_DECISION_REQUIRED);
-      decision.add(ReasonCode::PolicyDeniesAutoRollback,
-                   "stage failure requires an explicit rollback decision");
+      if (!effective.allow_automatic_rollback) {
+        decision.add(ReasonCode::PolicyDeniesAutoRollback,
+                     "stage failure requires an explicit rollback decision");
+      }
     }
     decision.normalize();
     return decision;
@@ -774,6 +947,15 @@ Decision LifecycleEngine::fail_stage(const RolloutProgressRequest& request) {
     return decision.add(ReasonCode::RolloutStageGenerationMismatch,
                         "request cites a superseded stage generation");
   }
+  if (request.stage.valid() && request.stage != plan->stages[plan->current_stage_index].id) {
+    decision.set_outcome(OutcomeCode::CONFLICT);
+    return decision.add(ReasonCode::StageOrderViolation,
+                        "request names a stage that is not the current stage");
+  }
+  if (const Decision scope = impl_->check_scope(plan->root_scope, request.scope_generation);
+      !scope.allowed()) {
+    return scope;
+  }
   const Decision epoch = impl_->check_epoch(request.epoch);
   if (!epoch.allowed()) return epoch;
   const Decision worker = impl_->check_worker(request.worker, request.boot, request.epoch);
@@ -818,7 +1000,7 @@ Decision LifecycleEngine::fail_stage(const RolloutProgressRequest& request) {
   plan->failed = true;
   plan->stage_entered = false;
   plan->updated_sequence = impl_->bump_sequence();
-  impl_->state.authority.supersede_rollout(plan->id, plan->generation);
+  impl_->withdraw_overlays(*plan);
   impl_->advance_lifecycle_to(*record, LifecycleState::CANARY_FAILED);
   record->updated_sequence = impl_->bump_sequence();
   return decision;
@@ -844,23 +1026,13 @@ Decision LifecycleEngine::supersede_rollout(RolloutId rollout_id, RolloutGenerat
                         "supersession request originates from a superseded epoch");
   }
   if (plan->superseded) return decision;
-
-  plan->superseded = true;
-  plan->stage_entered = false;
-  plan->updated_sequence = impl_->bump_sequence();
-  StageRecord record;
-  record.stage = plan->stages[plan->current_stage_index].id;
-  record.generation = plan->current_stage_generation;
-  record.entered_sequence = plan->created_sequence;
-  record.decided_sequence = plan->updated_sequence;
-  record.decision = StageDecision::Superseded;
-  if (!reason.empty()) {
-    std::string detail_text(reason);
-    detail::clamp_detail(detail_text);
-    record.reasons.emplace_back(ReasonCode::RolloutSuperseded, detail_text);
+  if (!plan->live()) {
+    // A finished plan is history. The authority it committed is serving, and it
+    // changes hands through a promotion or a rollback only.
+    decision.set_outcome(OutcomeCode::Rejected);
+    return decision.add(ReasonCode::RolloutAlreadyComplete, "rollout is no longer live");
   }
-  plan->history.push_back(std::move(record));
-  impl_->state.authority.supersede_rollout(plan->id, plan->generation);
+  impl_->supersede_plan(*plan, ReasonCode::RolloutSuperseded, std::string(reason));
   ModelVersionRecord* candidate = impl_->version_mut(plan->model, plan->candidate);
   if (candidate != nullptr && !candidate->retired()) {
     impl_->advance_lifecycle_to(*candidate, LifecycleState::DRAINING);

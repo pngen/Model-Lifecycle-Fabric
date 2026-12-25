@@ -135,9 +135,9 @@ Decision LifecycleEngine::evaluate_rollback_locked(const RollbackRequest& reques
       fault(OutcomeCode::STALE_PLAN, ReasonCode::ModelGenerationMismatch,
             "rollback cites a superseded target model generation");
     }
-    if (!target->has_compatibility()) {
-      fault(OutcomeCode::INCOMPATIBLE, ReasonCode::RollbackTargetIncompatible,
-            "rollback target has no current compatibility binding");
+    if (const Reason target_fault = impl_->rollback_target_fault(target, ModelGeneration{});
+        target_fault.code == ReasonCode::RollbackTargetIncompatible) {
+      fault(OutcomeCode::INCOMPATIBLE, target_fault.code, target_fault.detail);
     }
     if (target->version == candidate->version) {
       fault(OutcomeCode::Rejected, ReasonCode::RollbackTargetUnknown,
@@ -206,68 +206,81 @@ RollbackOutcome LifecycleEngine::rollback(const RollbackRequest& request) {
     return outcome;
   }
 
-  const RollbackId rollback_id(impl_->state.next_rollback_id);
-  const RollbackGeneration rollback_generation = next_generation(candidate->rollback_generation);
+  // Without a cited rollout the live plan of the candidate is the one to stop: a
+  // late stage completion must not take the scope back.
+  RolloutPlan* plan = request.rollout.valid() ? impl_->rollout_mut(request.rollout)
+                                              : impl_->live_plan_of(candidate->version);
+  return impl_->commit_rollback(*candidate, *target, {request.scope}, plan);
+}
 
-  // 1. Fence the candidate's promotion authority in the rollback scope. A
-  //    rollback never lets the failed generation keep serving that scope.
-  impl_->state.authority.supersede_scope(request.scope);
-
-  // 2. Restore the previous generation's authority.
-  Decision granted = impl_->grant_authority(*target, request.scope, AuthorityKind::Exclusive,
-                                            nullptr, nullptr, PromotionId{},
-                                            PromotionGeneration{}, rollback_id,
-                                            rollback_generation, true, ModelVersionId{},
-                                            ModelGeneration{});
-  if (!granted.allowed()) {
-    outcome.decision = granted;
-    return outcome;
-  }
-  impl_->advance_lifecycle_to(*target, LifecycleState::CURRENT);
-  target->updated_sequence = impl_->bump_sequence();
-  outcome.restored_scopes.push_back(request.scope);
-
-  // 3. Drain the candidate where it lost authority, and record the rollback.
-  impl_->state.authority.mark_draining(candidate->model, candidate->version, request.scope);
-  if (!impl_->holds_live_authority(candidate->model, candidate->version, true)) {
-    impl_->advance_lifecycle_to(*candidate, LifecycleState::ROLLED_BACK);
-  } else {
-    impl_->advance_lifecycle_to(*candidate, LifecycleState::PARTIALLY_PROMOTED);
-  }
-  candidate->last_rollback = rollback_id;
-  candidate->rollback_generation = rollback_generation;
-  candidate->updated_sequence = impl_->bump_sequence();
-
-  // 4. Stop further rollout of the candidate. A late stage completion can no
-  //    longer commit because the plan is no longer live and its authority is
-  //    gone.
-  if (request.rollout.valid()) {
-    RolloutPlan* plan = impl_->rollout_mut(request.rollout);
-    if (plan != nullptr) {
-      if (plan->live()) {
-        plan->failed = true;
-        plan->stage_entered = false;
-        StageRecord record;
-        record.stage = plan->stages[plan->current_stage_index].id;
-        record.generation = plan->current_stage_generation;
-        record.entered_sequence = plan->created_sequence;
-        record.decided_sequence = impl_->bump_sequence();
-        record.decision = StageDecision::RolledBack;
-        record.reasons.emplace_back(ReasonCode::RolloutSuperseded,
-                                    "rollback committed against this rollout");
-        plan->history.push_back(std::move(record));
-      }
-      plan->last_rollback = rollback_id;
-      plan->last_rollback_generation = rollback_generation;
-      plan->updated_sequence = impl_->bump_sequence();
+RollbackOutcome LifecycleEngine::Impl::commit_rollback(ModelVersionRecord& candidate,
+                                                       ModelVersionRecord& target,
+                                                       const std::vector<ScopeId>& scopes,
+                                                       RolloutPlan* plan) {
+  RollbackOutcome outcome;
+  const RollbackId rollback_id(state.next_rollback_id);
+  const RollbackGeneration rollback_generation = next_generation(candidate.rollback_generation);
+  for (ScopeId scope : scopes) {
+    // 1. Fence the candidate's authority in the scope. Bindings of other
+    //    generations are none of this rollback's business.
+    withdraw([&candidate, scope](const AuthorityBinding& binding) {
+      return binding.scope == scope && binding.model == candidate.model &&
+             binding.version == candidate.version;
+    });
+    // 2. Restore the target's authority.
+    Decision granted = grant_authority(target, scope, AuthorityKind::Exclusive, nullptr, nullptr,
+                                       PromotionId{}, PromotionGeneration{}, rollback_id,
+                                       rollback_generation, true, ModelVersionId{},
+                                       ModelGeneration{});
+    if (!granted.allowed()) {
+      outcome.decision = granted;
+      return outcome;
     }
+    outcome.restored_scopes.push_back(scope);
+  }
+  advance_lifecycle_to(target, LifecycleState::CURRENT);
+  target.updated_sequence = bump_sequence();
+
+  // 3. Stop further rollout of the candidate. A late stage completion can no longer
+  //    commit because the plan is no longer live and its canary share is gone.
+  if (plan != nullptr) {
+    if (plan->live()) {
+      plan->failed = true;
+      plan->stage_entered = false;
+      StageRecord record;
+      record.stage = plan->stages[plan->current_stage_index].id;
+      record.generation = plan->current_stage_generation;
+      record.entered_sequence = plan->created_sequence;
+      record.decided_sequence = bump_sequence();
+      record.decision = StageDecision::RolledBack;
+      record.reasons.emplace_back(ReasonCode::RolloutSuperseded,
+                                  "rollback committed against this rollout");
+      plan->history.push_back(std::move(record));
+      withdraw_overlays(*plan);
+    }
+    plan->last_rollback = rollback_id;
+    plan->last_rollback_generation = rollback_generation;
+    plan->updated_sequence = bump_sequence();
   }
 
-  impl_->state.next_rollback_id = rollback_id.raw() + 1;
-  impl_->state.committed_rollbacks.emplace(request.rollout.valid() ? request.rollout.raw() : 0,
-                                           rollback_generation.raw());
-  impl_->state.scopes.touch(request.scope);
+  // 4. Record the rollback on the candidate. It is rolled back once it serves
+  //    nothing, and no longer current everywhere while it still serves elsewhere.
+  if (!holds_live_authority(candidate.model, candidate.version, true)) {
+    advance_lifecycle_to(candidate, LifecycleState::ROLLED_BACK);
+  } else if (candidate.state == LifecycleState::CURRENT ||
+             candidate.state == LifecycleState::CANARY_ACTIVE) {
+    advance_lifecycle_to(candidate, LifecycleState::PARTIALLY_PROMOTED);
+  }
+  candidate.last_rollback = rollback_id;
+  candidate.rollback_generation = rollback_generation;
+  candidate.updated_sequence = bump_sequence();
 
+  state.next_rollback_id = rollback_id.raw() + 1;
+  // Without a plan the rollback identity itself is recorded: generations count per
+  // candidate, so two of them would fall together.
+  state.committed_rollbacks.emplace(plan != nullptr ? plan->id.raw() : 0,
+                                    plan != nullptr ? rollback_generation.raw()
+                                                    : rollback_id.raw());
   outcome.rollback = rollback_id;
   outcome.rollback_generation = rollback_generation;
   outcome.decision = Decision(OutcomeCode::ROLLBACK_ALLOWED);

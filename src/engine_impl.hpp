@@ -29,6 +29,13 @@ inline constexpr std::size_t kMaxRecordDetail = 256;
 /// characters that survive canonical serialization unchanged.
 [[nodiscard]] bool valid_token(std::string_view text, std::size_t max_length) noexcept;
 
+/// Longest declared model requirement. Longer ones could not be read back from the
+/// durable state.
+inline constexpr std::size_t kMaxRequirementLength = 256;
+
+/// True when every requirement string is within its bound.
+[[nodiscard]] bool valid_requirements(const ModelRequirements& requirements) noexcept;
+
 /// Clamp a detail string to the retained bound.
 void clamp_detail(std::string& text, std::size_t max_length = kMaxReasonDetail);
 
@@ -128,6 +135,14 @@ struct LifecycleEngine::Impl {
     return found == state.workers.end() ? nullptr : &found->second;
   }
 
+  /// The live plan of a candidate, or nullptr. A candidate has at most one.
+  [[nodiscard]] RolloutPlan* live_plan_of(ModelVersionId candidate) {
+    for (auto& entry : state.rollouts) {
+      if (entry.second.candidate == candidate && entry.second.live()) return &entry.second;
+    }
+    return nullptr;
+  }
+
   // --- sequence and identity ---------------------------------------------
   Sequence bump_sequence() {
     state.sequence = next_generation(state.sequence);
@@ -156,6 +171,22 @@ struct LifecycleEngine::Impl {
   [[nodiscard]] CompatibilityResult resolve_compatibility_for(
       const ModelVersionRecord& record, std::string_view environment_key,
       const std::optional<EnvironmentProfile>& environment) const;
+
+  /// Resolve a requirement at the evidence store, with the age limit of the policy
+  /// and with the publisher checked against the current worker leases.
+  [[nodiscard]] EvidenceLookup resolve_evidence(const EvidenceRequirement& requirement,
+                                                const EvidenceSubject& subject) const;
+
+  /// Reason why a version cannot serve as a rollback target; None when it can.
+  [[nodiscard]] Reason rollback_target_fault(const ModelVersionRecord* target,
+                                             ModelGeneration expected) const;
+
+  /// Everything that must hold before a stage may be entered: the plan covers it,
+  /// its scopes admit another generation, and residency is current where required.
+  /// `reserved` is the number of bindings the caller commits together with the entry.
+  [[nodiscard]] Decision check_stage_entry(const RolloutPlan& plan, const StageDefinition& stage,
+                                           const ModelVersionRecord& record,
+                                           std::size_t reserved) const;
 
   /// Evaluate one numeric criterion against current evidence.
   struct CriterionResult {
@@ -186,6 +217,37 @@ struct LifecycleEngine::Impl {
                            RollbackId rollback, RollbackGeneration rollback_generation,
                            bool supersede_existing, ModelVersionId retention_target,
                            ModelGeneration retention_generation);
+
+  /// Supersede every live binding the predicate selects and advance the generation
+  /// of every scope that lost one.
+  template <class Predicate>
+  std::size_t withdraw(Predicate selects) {
+    std::size_t changed = 0;
+    for (auto& entry : state.authority.raw_mutable()) {
+      bool touched = false;
+      for (AuthorityBinding& binding : entry.second) {
+        if (binding.superseded || !selects(binding)) continue;
+        binding.superseded = true;
+        touched = true;
+        ++changed;
+      }
+      if (touched) state.scopes.touch(ScopeId(entry.first));
+    }
+    return changed;
+  }
+
+  /// Withdraw the canary and split-traffic share of a plan that stopped. Scopes a
+  /// stage already committed keep their exclusive binding until a rollback decides.
+  void withdraw_overlays(const RolloutPlan& plan);
+
+  /// Mark a live plan superseded, append the record to its history, and withdraw
+  /// all of its authority.
+  void supersede_plan(RolloutPlan& plan, ReasonCode code, std::string detail_text);
+
+  /// Commit a rollback the gate has allowed: restore the target in every scope, stop
+  /// the plan, and record the rollback identity.
+  RollbackOutcome commit_rollback(ModelVersionRecord& candidate, ModelVersionRecord& target,
+                                  const std::vector<ScopeId>& scopes, RolloutPlan* plan);
 
   /// True when the version currently holds live exclusive authority somewhere.
   [[nodiscard]] bool holds_live_authority(ModelId model, ModelVersionId version,

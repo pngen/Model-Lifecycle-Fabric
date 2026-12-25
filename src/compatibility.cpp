@@ -181,6 +181,10 @@ CompatibilityResult evaluate_requirements(const ModelRequirements& requirements,
   }
 
   // --- runtime ------------------------------------------------------------
+  if (requirements.runtime.empty() && !requirements.runtime_min_version.empty()) {
+    unknown(ReasonCode::CompatibilityUnknown,
+            "a minimum runtime version is required without naming the runtime");
+  }
   if (!requirements.runtime.empty()) {
     if (environment.runtime.empty()) {
       unknown(ReasonCode::CompatibilityUnknown, "environment reports no runtime identity");
